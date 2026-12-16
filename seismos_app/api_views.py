@@ -223,6 +223,11 @@ def _load_series(conn, ssdi_id, start_date, end_date, median_window):
     if df.empty or len(df) < 2:
         return None
 
+    # alldata da qatorlar qo'shilish tartibida qaytadi. Keyinroq yuklangan eski
+    # sanalar (bo'shliqlarni to'ldirish) jadval oxirida bo'ladi va saralanmasa
+    # grafik chizig'i orqaga "sakraydi". Shuning uchun sana bo'yicha saralanadi.
+    df = df.sort_values("date", kind="stable").reset_index(drop=True)
+
     # Median oyna (foydalanuvchi tanlagan bo'lsa) — kunlik median + rolling median
     if median_window and median_window > 0:
         daily = (

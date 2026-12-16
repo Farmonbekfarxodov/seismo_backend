@@ -49,3 +49,58 @@ class SpmFolderRequestSerializer(serializers.Serializer):
     # Desktop skript fayllarni o'qigach O'CHIRIB yuborardi; serverda bu
     # xavfli bo'lgani uchun standart holatda o'chirilmaydi
     delete_after = serializers.BooleanField(required=False, default=False)
+
+
+class CorrectionLookupSerializer(serializers.Serializer):
+    """GET /upload/correct/value/ — bitta katakni topish uchun.
+
+    stansiya / skvajina / parametr nomlari all_izmereniya jadvalidagi
+    qiymatlar bilan aynan bir xil bo'lishi kerak (ro'yxat
+    /upload/correct/options/ dan olinadi).
+    """
+
+    station = serializers.CharField()
+    well = serializers.CharField()
+    param = serializers.CharField()
+    date = serializers.DateField()  # YYYY-MM-DD
+
+
+class CorrectionUpdateSerializer(CorrectionLookupSerializer):
+    """POST /upload/correct/ — katakdagi qiymatni almashtirish.
+
+    `datetime` — GET javobidagi aniq vaqt ("YYYY-MM-DD HH:MM:SS"); o'sha kunda
+    hali yozuv bo'lmasa yuborilmaydi va kun boshi (00:00) olinadi.
+    `old_value` — foydalanuvchi ekranda ko'rgan eski qiymat. Bazadagi qiymat
+    shu orada boshqa birov tomonidan o'zgartirilgan bo'lsa saqlash rad etiladi.
+    """
+
+    datetime = serializers.CharField(required=False, allow_blank=True, allow_null=True, default=None)
+    new_value = serializers.FloatField()
+    old_value = serializers.FloatField(required=False, allow_null=True, default=None)
+
+    def validate_new_value(self, value):
+        import math
+        if not math.isfinite(value):
+            raise serializers.ValidationError("Yangi qiymat son bo'lishi kerak.")
+        return value
+
+    def validate(self, attrs):
+        import datetime as _dt
+        raw = attrs.get("datetime")
+        if raw:
+            try:
+                parsed = _dt.datetime.fromisoformat(raw.replace("T", " "))
+            except ValueError:
+                raise serializers.ValidationError(
+                    {"datetime": "Vaqt YYYY-MM-DD HH:MM:SS formatida bo'lishi kerak."}
+                )
+            if parsed.tzinfo is not None:
+                parsed = parsed.replace(tzinfo=None)
+            if parsed.date() != attrs["date"]:
+                raise serializers.ValidationError(
+                    {"datetime": "Vaqt tanlangan sanaga tegishli emas."}
+                )
+            attrs["datetime"] = parsed
+        else:
+            attrs["datetime"] = _dt.datetime.combine(attrs["date"], _dt.time())
+        return attrs

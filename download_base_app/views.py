@@ -1,4 +1,6 @@
 import json
+import math
+import re
 import time
 import logging
 import datetime as dt
@@ -12,7 +14,12 @@ from decouple import config
 from datetime import timedelta
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
-from .serializers import MagnitkaSyncRequestSerializer, ApiUploadRequestSerializer
+from .serializers import (
+    MagnitkaSyncRequestSerializer,
+    ApiUploadRequestSerializer,
+    CorrectionLookupSerializer,
+    CorrectionUpdateSerializer,
+)
 
 # ✅ Logging
 logging.basicConfig(
@@ -1470,3 +1477,267 @@ def spm_upload_folder(request):
         "message": f"{len(results)} ta fayl qayta ishlandi"
                    + (f", {deleted} tasi o'chirildi." if delete_after else "."),
     })
+
+
+# ═══════════════════════ QIYMATNI TUZATISH (6-bo'lim) ═══════════════════════
+# alldata jadvalidagi bitta katakni (sana × ssdi_id ustuni) qo'lda tuzatish.
+# Yozish manzili: asosiy baza (DB_*) — Seismos sahifasi grafiklarni shu yerdan
+# o'qiydi, qator qiymatlari keshlanmaydi, shuning uchun tuzatish darhol ko'rinadi.
+
+_SSDI_COLUMN_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+class CorrectionError(Exception):
+    """Foydalanuvchiga ko'rsatiladigan xato (status kodi bilan)."""
+
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def _format_cell_datetime(value):
+    parsed = _parse_to_datetime(value)
+    return parsed.strftime("%Y-%m-%d %H:%M:%S") if parsed else str(value)
+
+
+def _cell_value(value):
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def get_correction_options(connection):
+    """{stansiya: {skvajina: [{"param", "ssdi_id"}, ...]}} — all_izmereniya dan."""
+    cursor = connection.cursor()
+    try:
+        cursor.execute(
+            "SELECT stansiya, skvajina, izmereniya, ssdi_id FROM all_izmereniya "
+            "ORDER BY stansiya, skvajina, izmereniya"
+        )
+        tree = {}
+        for stansiya, skvajina, izmereniya, ssdi_id in cursor.fetchall():
+            if not stansiya or not skvajina or not izmereniya or ssdi_id is None:
+                continue
+            tree.setdefault(stansiya.strip(), {}).setdefault(skvajina.strip(), []).append(
+                {"param": izmereniya.strip(), "ssdi_id": str(ssdi_id)}
+            )
+        return tree
+    finally:
+        cursor.close()
+
+
+def _resolve_ssdi_column(cursor, station, well, param):
+    """Stansiya + quduq + parametr -> alldata ustuni nomi (ssdi_id).
+
+    Ustun nomi SQL ichiga qo'yiladi, shuning uchun u faqat all_izmereniya
+    dan olinadi, alldata da borligi tekshiriladi va harf/raqam bo'lishi shart.
+    """
+    cursor.execute(
+        "SELECT ssdi_id FROM all_izmereniya "
+        "WHERE TRIM(stansiya)=%s AND TRIM(skvajina)=%s AND TRIM(izmereniya)=%s",
+        (station.strip(), well.strip(), param.strip()),
+    )
+    rows = cursor.fetchall()
+    if not rows:
+        raise CorrectionError("Bu stansiya/quduq/parametr birikmasi topilmadi.", 404)
+    ssdi_id = str(rows[0][0])
+    if not _SSDI_COLUMN_RE.match(ssdi_id):
+        raise CorrectionError(f"Noto'g'ri ustun nomi: {ssdi_id}")
+
+    cursor.execute(
+        "SELECT COUNT(*) FROM information_schema.columns "
+        "WHERE table_schema = DATABASE() AND table_name = 'alldata' AND column_name = %s",
+        (ssdi_id,),
+    )
+    if cursor.fetchone()[0] == 0:
+        raise CorrectionError(
+            f"alldata jadvalida bu parametr uchun ustun yo'q ({ssdi_id}).", 404
+        )
+    return ssdi_id
+
+
+def get_cell_entries(connection, station, well, param, date):
+    """Tanlangan kundagi barcha o'lchov vaqtlari va ularning qiymatlari.
+
+    alldata da bir kunda bir nechta qator bo'lishi mumkin (API har quduq
+    uchun alohida qator qo'shadi, ba'zi o'lchovlar kuniga bir necha marta).
+    Har bir aniq vaqt uchun bitta yozuv qaytariladi; qiymati bor
+    vaqtlar birinchi turadi.
+    """
+    cursor = connection.cursor()
+    try:
+        ssdi_id = _resolve_ssdi_column(cursor, station, well, param)
+        day_start = dt.datetime.combine(date, dt.time())
+        cursor.execute(
+            f"SELECT date, `{ssdi_id}` FROM alldata "
+            f"WHERE date >= %s AND date < %s ORDER BY date",
+            (day_start, day_start + dt.timedelta(days=1)),
+        )
+        by_time = {}
+        for d, v in cursor.fetchall():
+            key = _format_cell_datetime(d)
+            value = _cell_value(v)
+            if key not in by_time or (by_time[key] is None and value is not None):
+                by_time[key] = value
+        entries = [{"datetime": k, "value": v} for k, v in by_time.items()]
+        # Qiymati borlar oldin, keyin vaqt bo'yicha
+        entries.sort(key=lambda e: (e["value"] is None, e["datetime"]))
+        return ssdi_id, entries
+    finally:
+        cursor.close()
+
+
+def _values_equal(a, b):
+    if a is None or b is None:
+        return a is None and b is None
+    # alldata ustunlari FLOAT (4 bayt) — o'qilgan qiymat kichik xatolik bilan qaytadi
+    return math.isclose(float(a), float(b), rel_tol=1e-6, abs_tol=1e-9)
+
+
+def update_cell_value(connection, station, well, param, when, new_value, old_value):
+    """alldata dagi bitta katakni yangilaydi. (ssdi_id, eski, yangi, amal) qaytaradi.
+
+    - O'sha vaqtda qiymat bor bo'lsa — UPDATE.
+    - Qator bor, lekin bu ustun bo'sh bo'lsa — bitta qatorga yoziladi
+      (bir vaqtda bir nechta qator bo'lsa ham qiymat takrorlanmaydi).
+    - Qator umuman yo'q bo'lsa — yangi qator INSERT qilinadi.
+    Bazadagi qiymat foydalanuvchi ko'rgan `old_value` dan farq qilsa, rad etiladi.
+    """
+    cursor = connection.cursor()
+    try:
+        ssdi_id = _resolve_ssdi_column(cursor, station, well, param)
+        col = f"`{ssdi_id}`"
+
+        cursor.execute(f"SELECT {col} FROM alldata WHERE date = %s", (when,))
+        rows = cursor.fetchall()
+        current_values = [_cell_value(r[0]) for r in rows if r[0] is not None]
+        current = current_values[0] if current_values else None
+
+        if not _values_equal(current, old_value):
+            raise CorrectionError(
+                "Bazadagi qiymat o'zgargan (hozir: "
+                f"{'bo‘sh' if current is None else current}). "
+                "Qiymatni qayta yuklab, keyin tasdiqlang.",
+                409,
+            )
+
+        if not rows:
+            cursor.execute(
+                f"INSERT INTO alldata (date, {col}) VALUES (%s, %s)", (when, new_value)
+            )
+            action = "inserted"
+        elif current_values:
+            cursor.execute(
+                f"UPDATE alldata SET {col} = %s WHERE date = %s AND {col} IS NOT NULL",
+                (new_value, when),
+            )
+            action = "updated"
+        else:
+            cursor.execute(
+                f"UPDATE alldata SET {col} = %s WHERE date = %s AND {col} IS NULL LIMIT 1",
+                (new_value, when),
+            )
+            action = "filled"
+
+        connection.commit()
+        return ssdi_id, current, new_value, action
+    except Exception:
+        try:
+            connection.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        cursor.close()
+
+
+def _first_serializer_error(errors):
+    first = next(iter(errors.values()))
+    if isinstance(first, dict):
+        return _first_serializer_error(first)
+    return str(first[0] if isinstance(first, list) else first)
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def correction_options(request):
+    """6-bo'lim uchun stansiya -> quduq -> parametr daraxti."""
+    try:
+        conn = get_db_connection()
+        try:
+            tree = get_correction_options(conn)
+        finally:
+            conn.close()
+        return JsonResponse({"success": True, "data": tree})
+    except Exception as e:
+        logger.error(f"❌ correction_options xato: {e}", exc_info=True)
+        return JsonResponse({"success": False, "message": str(e)}, status=500)
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def correction_value(request):
+    """Tanlangan katakdagi joriy qiymat(lar)."""
+    req = CorrectionLookupSerializer(data=request.query_params)
+    if not req.is_valid():
+        return JsonResponse({"success": False, "message": _first_serializer_error(req.errors)}, status=400)
+    v = req.validated_data
+    try:
+        conn = get_db_connection()
+        try:
+            ssdi_id, entries = get_cell_entries(conn, v["station"], v["well"], v["param"], v["date"])
+        finally:
+            conn.close()
+        return JsonResponse({
+            "success": True,
+            "ssdi_id": ssdi_id,
+            "date": v["date"].isoformat(),
+            "entries": entries,
+        })
+    except CorrectionError as e:
+        return JsonResponse({"success": False, "message": e.message}, status=e.status)
+    except Exception as e:
+        logger.error(f"❌ correction_value xato: {e}", exc_info=True)
+        return JsonResponse({"success": False, "message": str(e)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def correct_value(request):
+    """Tasdiqlangan yangi qiymatni alldata ga yozish."""
+    req = CorrectionUpdateSerializer(data=request.data)
+    if not req.is_valid():
+        return JsonResponse({"success": False, "message": _first_serializer_error(req.errors)}, status=400)
+    v = req.validated_data
+    try:
+        conn = get_db_connection()
+        try:
+            ssdi_id, old, new, action = update_cell_value(
+                conn, v["station"], v["well"], v["param"],
+                v["datetime"], v["new_value"], v["old_value"],
+            )
+        finally:
+            conn.close()
+        when = v["datetime"].strftime("%Y-%m-%d %H:%M:%S")
+        # Kim, qachon, nimani o'zgartirgani logda qoladi
+        logger.info(
+            f"✏️ Qiymat tuzatildi: user={request.user} | {v['station']} / {v['well']} / "
+            f"{v['param']} (ssdi {ssdi_id}) | {when} | {old} -> {new} ({action})"
+        )
+        return JsonResponse({
+            "success": True,
+            "message": f"Saqlandi: {when} | {'bo‘sh' if old is None else old} → {new}",
+            "datetime": when,
+            "old_value": old,
+            "new_value": new,
+            "action": action,
+        })
+    except CorrectionError as e:
+        return JsonResponse({"success": False, "message": e.message}, status=e.status)
+    except Exception as e:
+        logger.error(f"❌ correct_value xato: {e}", exc_info=True)
+        return JsonResponse({"success": False, "message": str(e)}, status=500)

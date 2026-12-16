@@ -5,6 +5,8 @@ Ishga tushirish:
     python manage.py test download_base_app --settings=seismo_project.settings_test
 """
 
+import json
+
 from django.test import SimpleTestCase
 
 from .serializers import MagnitkaSyncRequestSerializer, ApiUploadRequestSerializer
@@ -128,3 +130,271 @@ class XarabekApiUploadTests(SimpleTestCase):
         # bazada bor sanalar va bir xil yozuvning ikkinchi nusxasi qo'shilmaydi
         self.assertEqual(inserted, 2)
         self.assertEqual(sorted(p[0].count("`101`") + 2 * p[0].count("`201`") for p in cur.inserts), [1, 2])
+
+
+# ═══════════════════════ Qiymatni tuzatish (6-bo'lim) ═══════════════════════
+
+import datetime as _dt
+from unittest import mock
+
+from .serializers import CorrectionLookupSerializer, CorrectionUpdateSerializer
+
+
+class _AlldataCursor:
+    """alldata + all_izmereniya ning xotiradagi soxta nusxasi.
+
+    rows: [{"date": datetime, "<ssdi_id>": qiymat, ...}, ...]
+    """
+
+    def __init__(self, izmereniya, rows, columns=None):
+        self.izmereniya = izmereniya  # [(stansiya, skvajina, izmereniya, ssdi_id)]
+        self.rows = rows
+        self.columns = set(columns if columns is not None else {"date"} | {str(r[3]) for r in izmereniya})
+        self.writes = []
+        self._result = []
+
+    def execute(self, sql, params=()):
+        sql_l = " ".join(sql.split())
+        if sql_l.startswith("SELECT stansiya, skvajina, izmereniya, ssdi_id FROM all_izmereniya"):
+            self._result = sorted(self.izmereniya, key=lambda r: (r[0], r[1], r[2]))
+        elif sql_l.startswith("SELECT ssdi_id FROM all_izmereniya"):
+            st, w, p = params
+            self._result = [(r[3],) for r in self.izmereniya
+                            if (r[0].strip(), r[1].strip(), r[2].strip()) == (st, w, p)]
+        elif "information_schema" in sql_l:
+            self._result = [(1 if params[0] in self.columns else 0,)]
+        elif sql_l.startswith("SELECT date, `") and "date >= %s AND date < %s" in sql_l:
+            col = sql_l.split("`")[1]
+            lo, hi = params
+            self._result = [(r["date"], r.get(col)) for r in sorted(self.rows, key=lambda r: r["date"])
+                            if lo <= r["date"] < hi]
+        elif sql_l.startswith("SELECT `") and "WHERE date = %s" in sql_l:
+            col = sql_l.split("`")[1]
+            self._result = [(r.get(col),) for r in self.rows if r["date"] == params[0]]
+        elif sql_l.startswith("INSERT INTO alldata"):
+            col = sql_l.split("`")[1]
+            self.rows.append({"date": params[0], col: params[1]})
+            self.writes.append(("insert", col, params))
+            self._result = []
+        elif sql_l.startswith("UPDATE alldata SET `"):
+            col = sql_l.split("`")[1]
+            value, when = params
+            not_null = f"`{col}` IS NOT NULL" in sql_l
+            limit_one = sql_l.endswith("LIMIT 1")
+            for r in self.rows:
+                if r["date"] != when:
+                    continue
+                if (r.get(col) is not None) != not_null:
+                    continue
+                r[col] = value
+                self.writes.append(("update", col, params))
+                if limit_one:
+                    break
+            self._result = []
+        else:
+            raise AssertionError(f"Kutilmagan SQL: {sql_l}")
+
+    def fetchall(self):
+        return self._result
+
+    def fetchone(self):
+        return self._result[0] if self._result else None
+
+    def close(self):
+        pass
+
+
+class _AlldataConn:
+    def __init__(self, cursor):
+        self._cursor = cursor
+        self.commits = 0
+        self.rollbacks = 0
+
+    def cursor(self):
+        return self._cursor
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+    def close(self):
+        pass
+
+
+IZM = [
+    ("Xarabek", "Xarabek", "He", "101"),
+    ("Xarabek", "Xarabek", "pH", "102"),
+    ("Xarabek", "Bobur bulog'i", "He", "201"),
+    ("Chortoq ", "Chortoq 2", "Rn", "301"),
+]
+D = _dt.datetime
+
+
+class CorrectionSerializerTests(SimpleTestCase):
+    base = {"station": "Xarabek", "well": "Xarabek", "param": "He", "date": "2026-03-01"}
+
+    def test_lookup_valid(self):
+        s = CorrectionLookupSerializer(data=self.base)
+        self.assertTrue(s.is_valid(), s.errors)
+        self.assertEqual(s.validated_data["date"], _dt.date(2026, 3, 1))
+
+    def test_lookup_requires_param(self):
+        data = dict(self.base)
+        data.pop("param")
+        self.assertFalse(CorrectionLookupSerializer(data=data).is_valid())
+
+    def test_update_defaults_to_start_of_day(self):
+        s = CorrectionUpdateSerializer(data={**self.base, "new_value": "1.5"})
+        self.assertTrue(s.is_valid(), s.errors)
+        self.assertEqual(s.validated_data["datetime"], D(2026, 3, 1))
+        self.assertIsNone(s.validated_data["old_value"])
+
+    def test_update_datetime_must_match_date(self):
+        s = CorrectionUpdateSerializer(data={**self.base, "new_value": 1, "datetime": "2026-03-02 00:00:00"})
+        self.assertFalse(s.is_valid())
+
+    def test_update_rejects_non_number(self):
+        for bad in ("abc", "nan", "inf", ""):
+            s = CorrectionUpdateSerializer(data={**self.base, "new_value": bad})
+            self.assertFalse(s.is_valid(), bad)
+
+
+class CorrectionHelperTests(SimpleTestCase):
+    def test_options_tree_grouped_and_trimmed(self):
+        from .views import get_correction_options
+        tree = get_correction_options(_AlldataConn(_AlldataCursor(IZM, [])))
+        self.assertEqual(sorted(tree), ["Chortoq", "Xarabek"])
+        self.assertEqual(sorted(tree["Xarabek"]), ["Bobur bulog'i", "Xarabek"])
+        self.assertEqual([p["param"] for p in tree["Xarabek"]["Xarabek"]], ["He", "pH"])
+
+    def test_entries_for_day_only_and_values_first(self):
+        from .views import get_cell_entries
+        rows = [
+            {"date": D(2026, 3, 1), "201": 5.0},            # boshqa quduq qatori
+            {"date": D(2026, 3, 1, 9), "101": 3.25},
+            {"date": D(2026, 3, 2), "101": 9.0},            # boshqa kun
+        ]
+        ssdi, entries = get_cell_entries(
+            _AlldataConn(_AlldataCursor(IZM, rows)), "Xarabek", "Xarabek", "He", _dt.date(2026, 3, 1))
+        self.assertEqual(ssdi, "101")
+        self.assertEqual(entries, [
+            {"datetime": "2026-03-01 09:00:00", "value": 3.25},
+            {"datetime": "2026-03-01 00:00:00", "value": None},
+        ])
+
+    def test_unknown_combination_is_404(self):
+        from .views import get_cell_entries, CorrectionError
+        with self.assertRaises(CorrectionError) as ctx:
+            get_cell_entries(_AlldataConn(_AlldataCursor(IZM, [])), "Xarabek", "Xarabek", "CO2", _dt.date(2026, 3, 1))
+        self.assertEqual(ctx.exception.status, 404)
+
+    def test_missing_alldata_column_is_404(self):
+        from .views import get_cell_entries, CorrectionError
+        cur = _AlldataCursor(IZM, [], columns={"date", "101"})
+        with self.assertRaises(CorrectionError) as ctx:
+            get_cell_entries(_AlldataConn(cur), "Xarabek", "Xarabek", "pH", _dt.date(2026, 3, 1))
+        self.assertEqual(ctx.exception.status, 404)
+
+    def test_unsafe_column_name_rejected(self):
+        from .views import get_cell_entries, CorrectionError
+        izm = [("S", "W", "P", "1`; DROP TABLE alldata; --")]
+        with self.assertRaises(CorrectionError):
+            get_cell_entries(_AlldataConn(_AlldataCursor(izm, [])), "S", "W", "P", _dt.date(2026, 3, 1))
+
+    def test_update_existing_value(self):
+        from .views import update_cell_value
+        rows = [{"date": D(2026, 3, 1, 9), "101": 3.25, "102": 7.0}]
+        conn = _AlldataConn(_AlldataCursor(IZM, rows))
+        ssdi, old, new, action = update_cell_value(
+            conn, "Xarabek", "Xarabek", "He", D(2026, 3, 1, 9), 0.42, 3.25)
+        self.assertEqual((ssdi, old, new, action), ("101", 3.25, 0.42, "updated"))
+        self.assertEqual(rows[0], {"date": D(2026, 3, 1, 9), "101": 0.42, "102": 7.0})
+        self.assertEqual(conn.commits, 1)
+
+    def test_float_noise_in_old_value_is_accepted(self):
+        from .views import update_cell_value
+        # FLOAT ustundan 3.3 -> 3.299999952316284 bo'lib qaytadi
+        rows = [{"date": D(2026, 3, 1), "101": 3.299999952316284}]
+        conn = _AlldataConn(_AlldataCursor(IZM, rows))
+        update_cell_value(conn, "Xarabek", "Xarabek", "He", D(2026, 3, 1), 3.4, 3.3)
+        self.assertEqual(rows[0]["101"], 3.4)
+
+    def test_changed_meanwhile_is_rejected_without_write(self):
+        from .views import update_cell_value, CorrectionError
+        rows = [{"date": D(2026, 3, 1), "101": 8.0}]
+        cur = _AlldataCursor(IZM, rows)
+        conn = _AlldataConn(cur)
+        with self.assertRaises(CorrectionError) as ctx:
+            update_cell_value(conn, "Xarabek", "Xarabek", "He", D(2026, 3, 1), 1.0, 3.25)
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual(cur.writes, [])
+        self.assertEqual(rows[0]["101"], 8.0)
+        self.assertEqual(conn.commits, 0)
+
+    def test_empty_cell_filled_in_only_one_row(self):
+        from .views import update_cell_value
+        # Bir vaqtda ikki quduqning qatori bor, He ustuni ikkalasida bo'sh
+        rows = [{"date": D(2026, 3, 1), "201": 5.0}, {"date": D(2026, 3, 1), "102": 7.0}]
+        conn = _AlldataConn(_AlldataCursor(IZM, rows))
+        *_, action = update_cell_value(conn, "Xarabek", "Xarabek", "He", D(2026, 3, 1), 2.0, None)
+        self.assertEqual(action, "filled")
+        self.assertEqual(sum(1 for r in rows if r.get("101") == 2.0), 1)
+
+    def test_no_row_on_date_inserts_new_row(self):
+        from .views import update_cell_value
+        rows = []
+        conn = _AlldataConn(_AlldataCursor(IZM, rows))
+        *_, action = update_cell_value(conn, "Xarabek", "Xarabek", "He", D(2026, 3, 1), 2.0, None)
+        self.assertEqual(action, "inserted")
+        self.assertEqual(rows, [{"date": D(2026, 3, 1), "101": 2.0}])
+
+
+class CorrectionEndpointTests(SimpleTestCase):
+    def _call(self, view, method, path, data, rows):
+        from rest_framework.test import APIRequestFactory, force_authenticate
+        factory = APIRequestFactory()
+        request = (factory.get(path, data) if method == "get"
+                   else factory.post(path, data, format="json"))
+        force_authenticate(request, user=mock.Mock(is_authenticated=True, __str__=lambda s: "tester"))
+        conn = _AlldataConn(_AlldataCursor(IZM, rows))
+        with mock.patch("download_base_app.views.get_db_connection", return_value=conn):
+            response = view(request)
+        return response.status_code, json.loads(response.content)
+
+    def test_get_then_post_roundtrip(self):
+        from .views import correction_value, correct_value
+        rows = [{"date": D(2026, 3, 1, 9), "101": 3.25}]
+        params = {"station": "Xarabek", "well": "Xarabek", "param": "He", "date": "2026-03-01"}
+
+        status, body = self._call(correction_value, "get", "/upload/correct/value/", params, rows)
+        self.assertEqual(status, 200, body)
+        entry = body["entries"][0]
+        self.assertEqual(entry, {"datetime": "2026-03-01 09:00:00", "value": 3.25})
+
+        status, body = self._call(correct_value, "post", "/upload/correct/", {
+            **params, "datetime": entry["datetime"], "old_value": entry["value"], "new_value": 0.5,
+        }, rows)
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["success"])
+        self.assertEqual(rows[0]["101"], 0.5)
+
+    def test_post_conflict_returns_409(self):
+        from .views import correct_value
+        rows = [{"date": D(2026, 3, 1), "101": 9.0}]
+        status, body = self._call(correct_value, "post", "/upload/correct/", {
+            "station": "Xarabek", "well": "Xarabek", "param": "He", "date": "2026-03-01",
+            "old_value": 3.25, "new_value": 0.5,
+        }, rows)
+        self.assertEqual(status, 409)
+        self.assertFalse(body["success"])
+        self.assertEqual(rows[0]["101"], 9.0)
+
+    def test_post_bad_value_returns_400(self):
+        from .views import correct_value
+        status, body = self._call(correct_value, "post", "/upload/correct/", {
+            "station": "Xarabek", "well": "Xarabek", "param": "He", "date": "2026-03-01",
+            "new_value": "abc",
+        }, [])
+        self.assertEqual(status, 400)
