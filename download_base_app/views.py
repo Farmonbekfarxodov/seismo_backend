@@ -126,7 +126,9 @@ STATIONS_AND_WELLS = {
     "XRB": {
         "name": "Xarabek",
         "wells": [
-            {"api_well": "Xaрабek", "db_well": "Xarabek"},
+            # geofizik.uz da quduq kodi "Xa" + kirillcha "рабек" (U+0440 U+0430 U+0431 U+0435 U+043A).
+            # Harflar aynan shunday bo'lmasa API 0 ta yozuv qaytaradi.
+            {"api_well": "Xa\u0440\u0430\u0431\u0435\u043a", "db_well": "Xarabek"},
             {"api_well": "Bobur bulog'i", "db_well": "Bobur bulog'i"}
         ]
     },
@@ -552,14 +554,42 @@ def save_api_data_to_db(connection, data_list):
 
     cursor = connection.cursor()
 
-    cursor.execute("SELECT MAX(date) FROM alldata")
-    last_date_row = cursor.fetchone()
-    last_date = _parse_to_datetime(last_date_row[0]) if last_date_row else None
-
     cursor.execute("SELECT skvajina, izmereniya, ssdi_id FROM all_izmereniya")
     ssdi_cache = {}
+    well_ssdi_ids = {}  # {normalize(db_well): [ssdi_id, ...]}
     for row in cursor.fetchall():
         ssdi_cache[(normalize_string(row[0]), normalize_string(row[1]))] = str(row[2])
+        well_ssdi_ids.setdefault(normalize_string(row[0]), []).append(str(row[2]))
+
+    cursor.execute(
+        "SELECT COLUMN_NAME FROM information_schema.columns "
+        "WHERE table_schema = DATABASE() AND table_name = 'alldata'"
+    )
+    alldata_columns = {str(r[0]) for r in cursor.fetchall()}
+
+    # Har bir quduq uchun bazada allaqachon bor sanalar alohida olinadi.
+    # Avval butun jadval bo'yicha bitta MAX(date) olinardi: bitta quduq
+    # ma'lumoti kechikib kelsa (masalan Xarabek, Bobur bulog'i), uning
+    # sanalari "allaqachon bor" deb jimgina tashlab yuborilardi va oraliqda
+    # bo'shliqlar qolardi. Endi faqat aynan shu quduq + shu sana bazada
+    # bo'lsa o'tkazib yuboriladi, shuning uchun qayta yuklash xavfsiz.
+    existing_dates_cache = {}
+
+    def existing_dates_for_well(db_well):
+        key = normalize_string(db_well)
+        if key in existing_dates_cache:
+            return existing_dates_cache[key]
+        cols = [c for c in well_ssdi_ids.get(key, []) if c in alldata_columns]
+        dates = set()
+        if cols:
+            where = " OR ".join(f"`{c}` IS NOT NULL" for c in cols)
+            cursor.execute(f"SELECT date FROM alldata WHERE {where}")
+            for (d,) in cursor.fetchall():
+                parsed = _parse_to_datetime(d)
+                if parsed:
+                    dates.add(parsed.date())
+        existing_dates_cache[key] = dates
+        return dates
 
     parsed_items = []
     for item in data_list:
@@ -569,11 +599,9 @@ def save_api_data_to_db(connection, data_list):
     parsed_items.sort(key=lambda x: x[0])
 
     inserted = 0
+    unmapped = set()
 
     for parsed_date, item in parsed_items:
-        if last_date and parsed_date <= last_date:
-            continue
-
         station_code = item.get("station_code")
         well_api = item.get("well_code")
         if not station_code or not well_api:
@@ -587,6 +615,15 @@ def save_api_data_to_db(connection, data_list):
                     db_well = w["db_well"]
                     break
         if not db_well:
+            if (station_code, well_api) not in unmapped:
+                unmapped.add((station_code, well_api))
+                logger.warning(
+                    f"⚠️ API quduq kodi mapping'da topilmadi: {station_code} / {well_api!r}"
+                )
+            continue
+
+        well_dates = existing_dates_for_well(db_well)
+        if parsed_date.date() in well_dates:
             continue
 
         values_dict = {"date": parsed_date}
@@ -616,6 +653,7 @@ def save_api_data_to_db(connection, data_list):
         try:
             cursor.execute(sql, tuple(values_dict.values()))
             inserted += 1
+            well_dates.add(parsed_date.date())
         except Exception as e:
             logger.error(f"❌ API INSERT xato ({parsed_date}, {db_well}): {e}")
 
