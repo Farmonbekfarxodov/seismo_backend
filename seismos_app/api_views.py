@@ -9,6 +9,7 @@ Endpointlar:
   GET  /seismos/api/options/  — quduqlar, parametrlar, median oynalari, koordinatalar
   POST /seismos/api/series/   — tanlangan quduq+parametrlar uchun vaqt qatorlari,
                                 statistika va tegishli zilzilalar (M/lgR filtri bilan)
+  GET  /seismos/api/well-series/ — bitta quduqning barcha parametrlari (0 qiymatlari bilan)
 """
 
 import logging
@@ -493,6 +494,69 @@ def api_well_info(request):
     except Exception as e:
         logger.error(f"Well info xato ({name}): {e}")
         return Response({"error": "Ma'lumot olinmadi"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+def _load_daily_values(conn, ssdi_id):
+    """Bitta parametrning butun tarixi, kunlik qiymat ko'rinishida.
+
+    _load_series'dan farqi: 0 qiymatlar TASHLAB YUBORILMAYDI va qator
+    siqilmaydi. 0 "o'lchanmagan" yoki haqiqiy 0 ekani hal qilinmagan, shuning
+    uchun ularni ko'rsatish/yashirishni frontend tanlaydi.
+    Bir kunda bir nechta o'lchov bo'lsa, noldan farqlilarining medianasi olinadi;
+    kunning hamma o'lchovi 0 bo'lsa, 0 qoladi.
+    """
+    query = text(f"SELECT date, `{ssdi_id}` FROM alldata WHERE `{ssdi_id}` IS NOT NULL")
+    data = conn.execute(query).fetchall()
+    if not data:
+        return None
+
+    df = pd.DataFrame(data, columns=["date", "value"])
+    df["date"] = pd.to_datetime(df["date"], errors="coerce").dt.normalize()
+    df["value"] = pd.to_numeric(df["value"], errors="coerce")
+    df = df.dropna()
+    if df.empty:
+        return None
+
+    nonzero = df[df["value"] != 0].groupby("date")["value"].median()
+    all_days = pd.Index(df["date"].unique()).sort_values()
+    daily = nonzero.reindex(all_days, fill_value=0.0)
+    return {
+        "dates": [d.strftime("%Y-%m-%d") for d in daily.index],
+        "values": [round(float(v), 6) for v in daily],
+    }
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def api_well_series(request):
+    """Bitta skvajinaning barcha parametrlari (quduq grafiklari sahifasi).
+
+    GET /seismos/api/well-series/?key=Stansiya | Skvajina
+    """
+    key = (request.GET.get("key") or "").strip()
+    if not key:
+        return Response({"error": "key parametri kerak"}, status=status.HTTP_400_BAD_REQUEST)
+
+    lst_stansiya, _ = fetch_data()
+    if key not in lst_stansiya:
+        return Response({"error": "Bunday skvajina topilmadi"}, status=status.HTTP_404_NOT_FOUND)
+
+    series, failed = {}, []
+    with get_db_engine().connect() as conn:
+        for param in sum(DEFAULT_ELEMENTS_GROUPS.values(), []):
+            ssdi_id = lst_stansiya[key].get(param)
+            if not ssdi_id:
+                continue
+            try:
+                loaded = _load_daily_values(conn, ssdi_id)
+            except Exception as e:
+                logger.error(f"Quduq grafigi: {key}/{param} o'qishda xato: {e}")
+                failed.append(param)
+                continue
+            if loaded:
+                series[param] = loaded
+
+    return Response({"key": key, "series": series, "failed": failed})
+
 
 from .serializers import EpochRequestSerializer
 
