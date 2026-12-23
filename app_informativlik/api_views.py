@@ -35,12 +35,20 @@ from seismos_app.views import (
     DEFAULT_ELEMENTS_GROUPS,
 )
 from .serializers import InformativityRequestSerializer, ExportRequestSerializer
-from .views import calculate_informativity_improved
+from .views import (
+    calculate_informativity_improved,
+    dedupe_same_day,
+    fill_short_gaps,
+    pick_magnitude_column,
+)
 
 logger = logging.getLogger(__name__)
 
 # Eski hardcoded yo'l o'rniga — loyiha ichidagi nisbiy yo'l
 USGS_CATALOG_PATH = settings.BASE_DIR / "static" / "shapefiles" / "USGS catalog.xlsx"
+
+# Shundan uzun bo'shliqlar interpolatsiya qilinmaydi (kuzatilmagan kun)
+MAX_GAP_DAYS = 10
 
 
 @api_view(["GET"])
@@ -59,8 +67,7 @@ def _load_earthquakes(min_mag, start_date, end_date):
     df = pd.read_excel(USGS_CATALOG_PATH)
     df["Event_date"] = pd.to_datetime(df["Event_date"], errors="coerce")
 
-    mag_cols = [c for c in df.columns if c.lower() in ("mb", "m", "ml")]
-    mag_col = mag_cols[0] if mag_cols else "Mb"
+    mag_col = pick_magnitude_column(df.columns)
 
     df[mag_col] = pd.to_numeric(df[mag_col], errors="coerce")
     df.dropna(subset=["Event_date", mag_col], inplace=True)
@@ -151,6 +158,7 @@ def api_analyze(request):
                     eq["R(km)"] > 1, eq[mag_col] / np.log10(eq["R(km)"]), np.nan
                 )
             eq = eq[eq["M/lgR"] >= min_mlgr]
+            eq = dedupe_same_day(eq, mag_col)
             if eq.empty:
                 continue
 
@@ -198,15 +206,16 @@ def api_analyze(request):
                     if df.empty:
                         continue
 
-                # 2-qadam: kunlik interpolatsiya + informativlik
-                indexed = df.set_index("date").asfreq("D")
-                indexed = indexed.interpolate(method="time", limit_direction="both")
-                indexed.dropna(inplace=True)
-                if indexed.empty:
+                # 2-qadam: faqat qisqa bo'shliqlarni interpolatsiya qilish.
+                # Uzun bo'shliqlar kuzatilmagan kun bo'lib qoladi.
+                values = fill_short_gaps(
+                    df.set_index("date")["value"].astype(float), MAX_GAP_DAYS
+                )
+                if values.empty:
                     continue
 
                 inf = calculate_informativity_improved(
-                    indexed["value"], eq, window_years,
+                    values, eq, window_years,
                     anomaly_duration, std_factor,
                     timedelta_before, timedelta_after,
                 )
@@ -220,6 +229,7 @@ def api_analyze(request):
                     "t": int(inf["t"]),
                     "n": int(inf["n"]),
                     "m": int(inf["m"]),
+                    "t_anom": int(inf["t_anom"]),
                     "t_T": round(float(inf["t_T"]), 4),
                     "m_n": round(float(inf["m_n"]), 4),
                     "phi_xi": round(float(inf["phi_xi"]), 4),
@@ -228,22 +238,25 @@ def api_analyze(request):
                     "informativity": inf["informativity"],
                 })
 
-                # Grafik uchun seriya (nuqtalar ko'p bo'lsa siqish)
-                dates = indexed.index
-                values = indexed["value"]
-                if len(values) > 5000:
-                    tmp = pd.DataFrame({"date": dates, "value": values.values})
-                    weekly = tmp.groupby(pd.Grouper(key="date", freq="W"))["value"].median().dropna()
-                    dates, values = weekly.index, weekly
+                # Grafik uchun seriya: bo'shliqlar null bo'lib qoladi,
+                # shunda chiziq ularni to'g'ri chiziq bilan ulamaydi.
+                plot = values.asfreq("D")
+                if len(plot) > 5000:
+                    plot = plot.resample("W").median()
+                dates = plot.index
+                plot_values = [
+                    None if pd.isna(x) else round(float(x), 6) for x in plot.values
+                ]
 
-                captured = set(inf.get("captured_earthquakes", []))
+                captured = set(inf["captured_earthquakes"])
+                used = eq.loc[inf["used_earthquakes"]]
                 eq_list = [
                     {
                         "date": row["Event_date"].strftime("%Y-%m-%d"),
                         "mb": round(float(row[mag_col]), 2),
                         "captured": idx in captured,
                     }
-                    for idx, row in eq.iterrows()
+                    for idx, row in used.iterrows()
                 ]
 
                 series_out.append({
@@ -254,9 +267,21 @@ def api_analyze(request):
                     "lon": lon,
                     "q": round(float(inf["q"]), 4),
                     "dates": [d.strftime("%Y-%m-%d") for d in dates],
-                    "values": [round(float(v), 6) for v in values],
-                    "mean": round(float(np.mean(values)), 6),
-                    "sigma": round(float(np.std(values)), 6),
+                    "values": plot_values,
+                    # Hisobda ishlatilgan chegaralar (har segment uchun)
+                    "segments": [
+                        {
+                            "start": seg["start"], "end": seg["end"],
+                            "mean": round(seg["mean"], 6),
+                            "upper": round(seg["upper"], 6),
+                            "lower": round(seg["lower"], 6),
+                        }
+                        for seg in inf["segment_results"]
+                    ],
+                    "anomalies": [
+                        {"start": a, "end": b} for a, b in inf["anomaly_intervals"]
+                    ],
+                    "std_factor": std_factor,
                     "earthquakes": eq_list,
                 })
     finally:
@@ -283,6 +308,8 @@ def api_analyze(request):
         },
         "meta": {
             "window_years": window_years, "std_factor": std_factor,
+            "timedelta_before": timedelta_before, "timedelta_after": timedelta_after,
+            "max_gap_days": MAX_GAP_DAYS,
             "min_mag": min_mag, "min_mlgr": min_mlgr,
         },
     })
@@ -318,14 +345,16 @@ def api_export(request):
     cell_left = workbook.add_format({"border": 1, "align": "left"})
 
     headers = [
-        "№", "Skvajina", "Parametr", "T (kun)", "t (anom.)", "n (zilz.)",
+        "№", "Skvajina", "Parametr", "T (kun)", "t (xavf kunlari)", "n (zilz.)",
         "m (tut.)", "t/T", "m/n", "Φ(ξ)", "q", "Ishonchlilik", "Informativlik",
+        "Anomaliya kunlari",
     ]
     ws.set_column("A:A", 5)
     ws.set_column("B:C", 15)
     ws.set_column("D:G", 10)
     ws.set_column("H:K", 12)
     ws.set_column("L:M", 20)
+    ws.set_column("N:N", 12)
 
     for col, h in enumerate(headers):
         ws.write(0, col, h, header)
@@ -344,6 +373,7 @@ def api_export(request):
         ws.write(row, 10, res.get("q", ""), cell)
         ws.write(row, 11, res.get("reliability", ""), cell_left)
         ws.write(row, 12, res.get("informativity", ""), cell_left)
+        ws.write(row, 13, res.get("t_anom", ""), cell)
 
     workbook.close()
     output.seek(0)

@@ -106,25 +106,35 @@ def gauss_phi(xi):
 
 def filter_long_sequences(anom_series, min_len):
     """
-    Faqat ketma-ket kamida `min_len` kunlik anomaliyalarni saqlaydi
+    Faqat ketma-ket kamida `min_len` kunlik anomaliyalarni saqlaydi.
+
+    Indeks DatetimeIndex bo'lsa, "ketma-ket" kalendar kunlar bo'yicha
+    tushuniladi: ma'lumotdagi bo'shliq (1 kundan katta oraliq) ketma-ketlikni
+    uzadi. Aks holda oddiy qatorlar bo'yicha sanaladi.
     """
     if anom_series.empty:
         return anom_series
 
     seq = anom_series.copy()
-    count = 0
+    values = seq.to_numpy()
+    idx = seq.index
+    is_dt = isinstance(idx, pd.DatetimeIndex)
+
     indices_to_zero = []
+    run_start = None
+    for i in range(len(values)):
+        broken = (
+            is_dt and i > 0 and (idx[i] - idx[i - 1]).days > 1
+        )
+        if run_start is not None and (values[i] != 1 or broken):
+            if i - run_start < min_len:
+                indices_to_zero.extend(range(run_start, i))
+            run_start = None
+        if values[i] == 1 and run_start is None:
+            run_start = i
 
-    for i in range(len(seq)):
-        if seq.iloc[i] == 1:
-            count += 1
-        else:
-            if 0 < count < min_len:
-                indices_to_zero.extend(range(i - count, i))
-            count = 0
-
-    if 0 < count < min_len:
-        indices_to_zero.extend(range(len(seq) - count, len(seq)))
+    if run_start is not None and len(values) - run_start < min_len:
+        indices_to_zero.extend(range(run_start, len(values)))
 
     if indices_to_zero:
         seq.iloc[indices_to_zero] = 0
@@ -132,178 +142,208 @@ def filter_long_sequences(anom_series, min_len):
     return seq
 
 
+def anomaly_runs(anom_series):
+    """
+    Anomaliya bayroqlaridan (0/1, kunlik DatetimeIndex) uzluksiz
+    intervallar ro'yxatini qaytaradi: [(boshlanish, tugash), ...].
+    Ma'lumotdagi bo'shliq intervalni uzadi.
+    """
+    flagged = anom_series[anom_series == 1].index
+    if len(flagged) == 0:
+        return []
+
+    intervals = []
+    current_start = flagged[0]
+    for i in range(1, len(flagged)):
+        if (flagged[i] - flagged[i - 1]).days > 1:
+            intervals.append((current_start, flagged[i - 1]))
+            current_start = flagged[i]
+    intervals.append((current_start, flagged[-1]))
+    return merge_intervals(intervals)
+
+
+def fill_short_gaps(series, max_gap_days):
+    """
+    Kunlik qatorga o'tkazadi va faqat `max_gap_days` kundan qisqa
+    bo'shliqlarni chiziqli interpolatsiya bilan to'ldiradi.
+    Uzun bo'shliqlar to'ldirilmaydi va natijadan chiqarib tashlanadi,
+    shunda ular T ga ham, mean/std ga ham qo'shilmaydi.
+    """
+    s = series.dropna().sort_index()
+    if s.empty:
+        return s
+    s = s.groupby(s.index.normalize()).mean()
+    daily = s.asfreq("D")
+
+    is_nan = daily.isna()
+    run_id = (~is_nan).cumsum()
+    gap_len = is_nan.groupby(run_id).transform("sum")
+    fillable = is_nan & (gap_len <= max_gap_days)
+
+    interpolated = daily.interpolate(method="time", limit_area="inside")
+    daily = daily.where(~fillable, interpolated)
+    return daily.dropna()
+
+
+def pick_magnitude_column(columns):
+    """
+    Katalogdagi magnituda ustunini tanlaydi. Avval aynan "Mb", keyin
+    katta-kichik harfga qaramay mb, m, ml (shu tartibda).
+    """
+    cols = list(columns)
+    if MAIN_MAGNITUDE_COLUMN in cols:
+        return MAIN_MAGNITUDE_COLUMN
+    lower = {c.lower(): c for c in cols if isinstance(c, str)}
+    for name in ("mb", "m", "ml"):
+        if name in lower:
+            return lower[name]
+    return MAIN_MAGNITUDE_COLUMN
+
+
+def dedupe_same_day(earthquakes_df, mag_col, date_col=DATE_COLUMN):
+    """
+    Bir kunda bir nechta zilzila bo'lsa, eng kattasini qoldiradi
+    (aftershoklar n ni sun'iy oshirmasligi uchun).
+    """
+    if earthquakes_df.empty:
+        return earthquakes_df
+    day = pd.to_datetime(earthquakes_df[date_col]).dt.normalize()
+    order = earthquakes_df.assign(_day=day).sort_values(
+        ["_day", mag_col], ascending=[True, False]
+    )
+    keep = order.drop_duplicates(subset="_day", keep="first").index
+    return earthquakes_df.loc[earthquakes_df.index.isin(keep)]
+
+
 def calculate_informativity_improved(data_series, earthquakes_df, window_years,
                                      anomaly_duration, std_factor,
-                                     timedelta_before, timedelta_after):
+                                     timedelta_before, timedelta_after,
+                                     date_col=DATE_COLUMN):
     """
-    YAXSHILANGAN VERSIYA:
-    1. 1-koddagi intervallarni birlashtirish
-    2. 1-koddagi to'liq Q formulasi
-    3. 2-koddagi median silliqlashtirish
-    4. 2-koddagi segment tahlili
+    Parametrning informativligi (zilzilani tasodifdan yaxshiroq
+    oldindan ko'rsatadimi).
+
+    data_series  — kunlik qiymatlar (DatetimeIndex). Uzun bo'shliqlar
+                   bo'lishi mumkin: ular kuzatilmagan kun hisoblanadi.
+    earthquakes_df — zilzilalar (date_col ustuni bilan).
+
+    Usul:
+    1. Har `window_years` yillik segmentda mean ± std_factor·std chegarasi;
+       chegaradan chiqqan kunlar anomaliya.
+    2. Kamida `anomaly_duration` kun uzluksiz davom etgan anomaliyalar
+       qoldiriladi (segment chegarasi anomaliyani uzmaydi).
+    3. Zilzila "tutilgan": biror anomaliya intervali
+       [zilzila − timedelta_before, zilzila + timedelta_after] oynasi
+       bilan kesishsa.
+    4. t — "xavf" kunlari: har anomaliya [boshlanish − after,
+       tugash + before] gacha kengaytirilib, kuzatilgan kunlar bilan
+       kesishmasi. Shunda t/T tasodifiy kunning tutilish ehtimoli bo'ladi
+       va m/n bilan to'g'ri solishtiriladi.
+    5. T va n faqat kuzatilgan kunlar bo'yicha: ma'lumot yo'q kundagi
+       zilzila n ga kirmaydi.
     """
-    if data_series.empty or earthquakes_df.empty:
+    if data_series is None or data_series.empty or earthquakes_df.empty:
         logging.warning("Ma'lumotlar yoki zilzilalar bo'sh")
         return None
 
-    captured_earthquake_indices = []
-    total_t = 0
-    total_m = 0
+    s = data_series.dropna().sort_index()
+    if s.empty:
+        return None
+    s = s.groupby(s.index.normalize()).mean()
+    observed = s.index  # kuzatilgan kunlar
+    T = len(s)
+
+    # ---- 1. Segmentlar bo'yicha anomaliya bayroqlari ----
+    flags = pd.Series(0, index=observed)
     segment_results = []
+    start_year = observed.min().year
+    end_year = observed.max().year
 
-    all_anomalies = pd.Series(0, index=data_series.index)
-
-    start_year = data_series.index.min().year
-    end_year = data_series.index.max().year
-
-    # ============================================
-    # 1. HAR SEGMENT UCHUN ANOMALIYA ANIQLASH
-    # ============================================
     for year_start in range(start_year, end_year + 1, window_years):
         year_end = year_start + window_years - 1
-
-        mask = (data_series.index >= f"{year_start}-01-01") & \
-               (data_series.index <= f"{year_end}-12-31")
-        segment = data_series.loc[mask].copy()
-
+        mask = (observed >= pd.Timestamp(f"{year_start}-01-01")) & \
+               (observed <= pd.Timestamp(f"{year_end}-12-31"))
+        segment = s[mask]
         if segment.empty:
             continue
 
         mean_val = segment.mean()
         std_val = segment.std()
-
         if std_val == 0 or np.isnan(std_val):
             continue
 
         upper = mean_val + std_factor * std_val
         lower = mean_val - std_factor * std_val
-
-        segment_df = pd.DataFrame({'value': segment})
-        segment_df['Anomaly'] = (
-                (segment_df['value'] > upper) |
-                (segment_df['value'] < lower)
-        ).astype(int)
-
-        # MUHIM: Qisqa anomaliyalarni filtrlash
-        segment_df['Anomaly'] = filter_long_sequences(
-            segment_df['Anomaly'], anomaly_duration
-        )
-
-        all_anomalies.loc[segment_df.index] = segment_df['Anomaly']
-
-        # 🔴 YANGI: INTERVALLARNI BIRLASHTIRISH (1-koddan)
-        anomalies = segment_df[segment_df['Anomaly'] == 1]
-
-        if len(anomalies) > 0:
-            intervals = []
-            current_start = anomalies.index[0]
-
-            for i in range(1, len(anomalies)):
-                prev = anomalies.index[i - 1]
-                now = anomalies.index[i]
-
-                if (now - prev).days > 1:
-                    intervals.append((current_start, prev))
-                    current_start = now
-
-            intervals.append((current_start, anomalies.index[-1]))
-
-            # Intervallarni birlashtirish
-            merged = merge_intervals(intervals)
-
-            # t = birlashtirilgan intervallar uzunligi
-            t_segment = sum((end - start).days + 1 for start, end in merged)
-        else:
-            t_segment = 0
-            merged = []
-
-        total_t += t_segment
-
-        # Zilzilalar
-        segment_start = pd.Timestamp(f"{year_start}-01-01")
-        segment_end = pd.Timestamp(f"{year_end}-12-31")
-
-        seg_eq = earthquakes_df[
-            (earthquakes_df['Event_date'] >= segment_start) &
-            (earthquakes_df['Event_date'] <= segment_end)
-            ]
+        flags[mask] = ((segment > upper) | (segment < lower)).astype(int).values
 
         segment_results.append({
             'year_start': year_start,
             'year_end': year_end,
-            'T': len(segment_df),
-            't': t_segment,
-            'n': len(seg_eq),
+            'start': segment.index.min().strftime("%Y-%m-%d"),
+            'end': segment.index.max().strftime("%Y-%m-%d"),
+            'T': int(len(segment)),
+            'n': 0,
             'm': 0,
             'mean': float(mean_val),
             'std': float(std_val),
             'upper': float(upper),
             'lower': float(lower),
-            'merged_intervals': merged  # 🔴 YANGI
         })
 
-    # ============================================
-    # 2. ZILZILALARNI TEKSHIRISH (TO'G'RI USUL)
-    # ============================================
-    for eq_idx, eq_row in earthquakes_df.iterrows():
-        eq_date = pd.to_datetime(eq_row['Event_date'])
+    # ---- 2. Qisqa anomaliyalarni olib tashlash (butun qator bo'yicha) ----
+    flags = filter_long_sequences(flags, anomaly_duration)
+    intervals = anomaly_runs(flags)
+    t_anom = int(flags.sum())
 
-        window_start = eq_date - pd.Timedelta(days=timedelta_before)
-        window_end = eq_date
+    # ---- 3. Xavf (alarm) kunlari: t ----
+    before = pd.Timedelta(days=timedelta_before)
+    after = pd.Timedelta(days=timedelta_after)
+    alarm = merge_intervals([(st - after, en + before) for st, en in intervals])
+    alarm_mask = np.zeros(T, dtype=bool)
+    for st, en in alarm:
+        alarm_mask |= (observed >= st) & (observed <= en)
+    total_t = int(alarm_mask.sum())
 
-        # 🔴 YANGI: Intervallar bo'yicha tekshirish
-        is_captured = False
+    # ---- 4. Zilzilalar: faqat kuzatilgan kunlardagilari ----
+    eq_days = pd.to_datetime(earthquakes_df[date_col]).dt.normalize()
+    in_obs = eq_days.isin(observed)
+    used = earthquakes_df[in_obs.values]
+    used_days = eq_days[in_obs.values]
+    n = len(used)
 
+    captured_earthquake_indices = []
+    for eq_idx, eq_day in zip(used.index, used_days):
+        w_start = eq_day - before
+        w_end = eq_day + after
+        hit = any(st <= w_end and en >= w_start for st, en in intervals)
         for seg in segment_results:
-            if seg['year_start'] <= eq_date.year <= seg['year_end']:
-                for start, end in seg['merged_intervals']:
-                    # Zilzila intervalga tushyaptimi?
-                    if start <= eq_date <= end:
-                        # Va interval oldinda boshlanganmi?
-                        if start >= window_start:
-                            is_captured = True
-                            seg['m'] += 1
-                            break
+            if seg['year_start'] <= eq_day.year <= seg['year_end']:
+                seg['n'] += 1
+                if hit:
+                    seg['m'] += 1
+                break
+        if hit:
+            captured_earthquake_indices.append(eq_idx)
+    total_m = len(captured_earthquake_indices)
 
-                if is_captured:
-                    break
-
-        if is_captured:
-            total_m += 1
-            if eq_idx not in captured_earthquake_indices:
-                captured_earthquake_indices.append(eq_idx)
-
-    # ============================================
-    # 3. UMUMIY STATISTIKA
-    # ============================================
-    T = len(data_series)
-    n = len(earthquakes_df)
-
+    # ---- 5. Umumiy statistika ----
     if T == 0 or n == 0 or total_t == 0:
         logging.warning(f"Yetarli ma'lumot yo'q: T={T}, n={n}, t={total_t}")
         return None
 
     t_T = float(total_t / T)
-    m_n = float(total_m / n if n > 0 else 0)
+    m_n = float(total_m / n)
 
-    # ξ va Φ(ξ)
-    try:
-        denominator = np.sqrt((1 / n) * t_T * (1 - t_T))
-        if denominator == 0:
-            xi = 0.0
-            phi_xi = 0.5
-        else:
-            xi = float((m_n - t_T) / denominator)
-            phi_xi = float(norm.cdf(xi))
-    except Exception as e:
-        logging.error(f"Phi(xi) xato: {e}")
+    denominator = np.sqrt((1 / n) * t_T * (1 - t_T))
+    if denominator == 0:
         xi = 0.0
-        phi_xi = 0.0
+        phi_xi = 0.5
+    else:
+        xi = float((m_n - t_T) / denominator)
+        phi_xi = float(norm.cdf(xi))
 
-    # 🔴 YANGI: 1-KODDAGI TO'LIQ Q FORMULASI
     q, delta, mu = compute_q_advanced(total_m, n, total_t, T)
 
-    # Baholash
     if phi_xi > 0.95:
         reliability = "Ishonchli (tasodifiy emas)"
         reliability_level = "Yuqori"
@@ -325,22 +365,14 @@ def calculate_informativity_improved(data_series, earthquakes_df, window_years,
         informativity_level = "Juda past"
 
     logging.info(
-        f"📊 Natija: T={T}, t={total_t}, n={n}, m={total_m}, "
-        f"t/T={t_T:.4f}, m/n={m_n:.4f}, Φ(ξ)={phi_xi:.4f}, "
-        f"q={q:.4f}, δ={delta:.4f}, μ={mu:.4f}"
+        f"Natija: T={T}, t={total_t} (anom={t_anom}), n={n}, m={total_m}, "
+        f"t/T={t_T:.4f}, m/n={m_n:.4f}, Φ(ξ)={phi_xi:.4f}, q={q:.4f}"
     )
-
-    # 🔴 Session uchun segment_results ni tozalash
-    clean_segment_results = []
-    for seg in segment_results:
-        clean_seg = seg.copy()
-        # Timestamp obyektlarini olib tashlash
-        clean_seg.pop('merged_intervals', None)
-        clean_segment_results.append(clean_seg)
 
     return {
         'T': T,
         't': total_t,
+        't_anom': t_anom,
         'n': n,
         'm': total_m,
         't_T': t_T,
@@ -348,16 +380,17 @@ def calculate_informativity_improved(data_series, earthquakes_df, window_years,
         'xi': xi,
         'phi_xi': phi_xi,
         'q': q,
-        'delta': delta,  # 🔴 YANGI
-        'mu': mu,  # 🔴 YANGI
+        'delta': delta,
+        'mu': mu,
         'reliability': reliability,
         'reliability_level': reliability_level,
         'informativity': informativity,
         'informativity_level': informativity_level,
-        'segment_results': clean_segment_results,
-        'segment_results_full': segment_results,  # Intervallar bilan (sessionga saqlanmaydi)
+        'segment_results': segment_results,
+        'anomaly_intervals': [
+            (st.strftime("%Y-%m-%d"), en.strftime("%Y-%m-%d")) for st, en in intervals
+        ],
         'captured_earthquakes': captured_earthquake_indices,
-        'all_anomalies': all_anomalies
+        'used_earthquakes': list(used.index),
+        'all_anomalies': flags,
     }
-
-
