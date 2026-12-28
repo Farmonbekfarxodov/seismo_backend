@@ -181,7 +181,7 @@ def _write_row(cursor, when, new) -> int:
         return sum(_fill_empty(cursor, when, {c: v}) for c, v in new.items())
 
 
-def copy_rows(cursor, rows, ssdi_ids) -> dict:
+def copy_rows(cursor, rows, ssdi_ids, day_only=False) -> dict:
     """Manba alldata qatorlarini boshqa bazaning alldata jadvaliga ko'chiradi.
 
     rows — [{"date": datetime, "<ssdi_id>": qiymat, ...}, ...]; commit
@@ -190,6 +190,9 @@ def copy_rows(cursor, rows, ssdi_ids) -> dict:
       - manba yoki manzilda soat ko'rsatilmagan (00:00) bo'lib, shu kunda
         xuddi shu qiymat bo'lsa, bu bitta o'lchov deb olinadi;
       - qolganlari bitta bo'sh qatorga yoki yangi qatorga yoziladi.
+
+    day_only=True — manbada soat umuman bo'lmaydi (geofizik.uz API): shu kunda
+    istalgan soatda qiymat bo'lsa, unga tegilmaydi va yangisi qo'shilmaydi.
 
     Qaytaradi: written — yozilgan, existing — bir xil qiymat bor,
     conflict — shu vaqtda boshqa qiymat bor (tegilmagan) qiymatlar soni.
@@ -228,7 +231,7 @@ def copy_rows(cursor, rows, ssdi_ids) -> dict:
                 continue
             value = float(value)
             day_values = existing.get((when.date(), c), [])
-            same_time = [v for t, v in day_values if t == when]
+            same_time = [v for t, v in day_values if day_only or t == when]
             if same_time:
                 same = any(_same(v, value) for v in same_time)
                 stats["existing" if same else "conflict"] += 1

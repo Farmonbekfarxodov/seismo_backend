@@ -556,48 +556,28 @@ def fetch_magnitka_from_api(date_start, date_end, token, station_code=None, chun
 
 
 def save_api_data_to_db(connection, data_list):
-    """API dan kelgan ma'lumotlarni asosiy bazaga INSERT qilish"""
+    """API dan kelgan qiymatlarni asosiy bazaga yozadi.
+
+    Borligi har bir sana va parametr bo'yicha alohida tekshiriladi, shuning
+    uchun kech kelgan parametr ham qo'shiladi, qayta yuklash esa xavfsiz.
+    Qaytaradi: {"written", "existing", "conflict", "invalid"}.
+    """
+    stats = {"written": 0, "existing": 0, "conflict": 0, "invalid": 0}
     if not data_list:
-        return 0
+        return stats
 
     cursor = connection.cursor()
 
     cursor.execute("SELECT skvajina, izmereniya, ssdi_id FROM all_izmereniya")
     ssdi_cache = {}
-    well_ssdi_ids = {}  # {normalize(db_well): [ssdi_id, ...]}
     for row in cursor.fetchall():
         ssdi_cache[(normalize_string(row[0]), normalize_string(row[1]))] = str(row[2])
-        well_ssdi_ids.setdefault(normalize_string(row[0]), []).append(str(row[2]))
 
     cursor.execute(
         "SELECT COLUMN_NAME FROM information_schema.columns "
         "WHERE table_schema = DATABASE() AND table_name = 'alldata'"
     )
     alldata_columns = {str(r[0]) for r in cursor.fetchall()}
-
-    # Har bir quduq uchun bazada allaqachon bor sanalar alohida olinadi.
-    # Avval butun jadval bo'yicha bitta MAX(date) olinardi: bitta quduq
-    # ma'lumoti kechikib kelsa (masalan Xarabek, Bobur bulog'i), uning
-    # sanalari "allaqachon bor" deb jimgina tashlab yuborilardi va oraliqda
-    # bo'shliqlar qolardi. Endi faqat aynan shu quduq + shu sana bazada
-    # bo'lsa o'tkazib yuboriladi, shuning uchun qayta yuklash xavfsiz.
-    existing_dates_cache = {}
-
-    def existing_dates_for_well(db_well):
-        key = normalize_string(db_well)
-        if key in existing_dates_cache:
-            return existing_dates_cache[key]
-        cols = [c for c in well_ssdi_ids.get(key, []) if c in alldata_columns]
-        dates = set()
-        if cols:
-            where = " OR ".join(f"`{c}` IS NOT NULL" for c in cols)
-            cursor.execute(f"SELECT date FROM alldata WHERE {where}")
-            for (d,) in cursor.fetchall():
-                parsed = _parse_to_datetime(d)
-                if parsed:
-                    dates.add(parsed.date())
-        existing_dates_cache[key] = dates
-        return dates
 
     parsed_items = []
     for item in data_list:
@@ -606,8 +586,9 @@ def save_api_data_to_db(connection, data_list):
             parsed_items.append((parsed_date, item))
     parsed_items.sort(key=lambda x: x[0])
 
-    inserted = 0
+    rows = []
     unmapped = set()
+    missing_columns = set()
 
     for parsed_date, item in parsed_items:
         station_code = item.get("station_code")
@@ -630,12 +611,7 @@ def save_api_data_to_db(connection, data_list):
                 )
             continue
 
-        well_dates = existing_dates_for_well(db_well)
-        if parsed_date.date() in well_dates:
-            continue
-
-        values_dict = {"date": parsed_date}
-        found_any = False
+        values_dict = {}
 
         for key, value in item.items():
             if key in ["date", "station_code", "well_code", "id", "created_at", "updated_at", "station", "well"]:
@@ -648,26 +624,31 @@ def save_api_data_to_db(connection, data_list):
             if not ssdi_id:
                 continue
 
-            values_dict[ssdi_id] = value
-            found_any = True
+            if ssdi_id not in alldata_columns:
+                missing_columns.add(ssdi_id)
+                stats["invalid"] += 1
+                continue
 
-        if not found_any:
-            continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                number = math.nan
+            if not math.isfinite(number):
+                stats["invalid"] += 1
+                continue
+            values_dict[ssdi_id] = number
 
-        columns = ", ".join(f"`{c}`" for c in values_dict.keys())
-        placeholders = ", ".join(["%s"] * len(values_dict))
-        sql = f"INSERT INTO alldata ({columns}) VALUES ({placeholders})"
+        if values_dict:
+            rows.append({"date": parsed_date, **values_dict})
 
-        try:
-            cursor.execute(sql, tuple(values_dict.values()))
-            inserted += 1
-            well_dates.add(parsed_date.date())
-        except Exception as e:
-            logger.error(f"❌ API INSERT xato ({parsed_date}, {db_well}): {e}")
+    if missing_columns:
+        logger.warning(f"⚠️ alldata da ustun yo'q: {sorted(missing_columns)}")
 
+    columns = sorted({c for r in rows for c in r if c != "date"})
+    stats.update(copy_rows(cursor, rows, columns, day_only=True))
     connection.commit()
     cursor.close()
-    return inserted
+    return stats
 
 
 # ==================== Transfer flow ====================
@@ -1192,10 +1173,17 @@ def upload_api(request):
             time.sleep(1)
 
         conn = get_db_connection()
-        inserted = save_api_data_to_db(conn, all_data)
+        stats = save_api_data_to_db(conn, all_data)
         conn.close()
 
-        return JsonResponse({"success": True, "message": f"API orqali {inserted} ta yozuv qo'shildi."})
+        message = f"API orqali {stats['written']} ta qiymat yozildi."
+        if stats["existing"]:
+            message += f" Bazada allaqachon bor: {stats['existing']} ta."
+        if stats["conflict"]:
+            message += f" Bazada boshqa qiymat bor, tegilmadi: {stats['conflict']} ta."
+        if stats["invalid"]:
+            message += f" Yozib bo'lmadi: {stats['invalid']} ta."
+        return JsonResponse({"success": True, "message": message})
 
     except Exception as e:
         logger.error(f"❌ upload_api xato: {e}", exc_info=True)

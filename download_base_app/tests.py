@@ -53,53 +53,6 @@ class ApiUploadSerializerTests(SimpleTestCase):
         self.assertFalse(s.is_valid())
 
 
-class _FakeCursor:
-    """save_api_data_to_db uchun minimal soxta MySQL cursor."""
-
-    def __init__(self, izmereniya, columns, existing):
-        self.izmereniya = izmereniya
-        self.columns = columns
-        self.existing = existing  # {ssdi_id: ["dd.mm.yyyy", ...]} bazada bor sanalar
-        self.inserts = []
-        self._result = []
-
-    def execute(self, sql, params=None):
-        if sql.startswith("SELECT skvajina"):
-            self._result = list(self.izmereniya)
-        elif "information_schema" in sql:
-            self._result = [(c,) for c in self.columns]
-        elif sql.startswith("SELECT date FROM alldata WHERE"):
-            self._result = [
-                (d,) for c, ds in self.existing.items()
-                if f"`{c}` IS NOT NULL" in sql for d in ds
-            ]
-        elif sql.startswith("INSERT INTO alldata"):
-            self.inserts.append((sql, params))
-            self._result = []
-        else:
-            raise AssertionError(f"Kutilmagan SQL: {sql}")
-
-    def fetchall(self):
-        return self._result
-
-    def fetchone(self):
-        return self._result[0] if self._result else None
-
-    def close(self):
-        pass
-
-
-class _FakeConn:
-    def __init__(self, cursor):
-        self._cursor = cursor
-
-    def cursor(self):
-        return self._cursor
-
-    def commit(self):
-        pass
-
-
 class XarabekApiUploadTests(SimpleTestCase):
     # geofizik.uz /api/wells va /api/hydrogen-seismologies dagi aynan shu kod
     API_XARABEK = "Xaрабек"
@@ -108,28 +61,6 @@ class XarabekApiUploadTests(SimpleTestCase):
         from .views import STATIONS_AND_WELLS
         api_wells = [w["api_well"] for w in STATIONS_AND_WELLS["XRB"]["wells"]]
         self.assertIn(self.API_XARABEK, api_wells)
-
-    def test_gaps_are_filled_per_well_without_duplicates(self):
-        from .views import save_api_data_to_db
-        cur = _FakeCursor(
-            izmereniya=[("Xarabek", "He", "101"), ("Bobur bulogʻi", "He", "201")],
-            columns=["date", "101", "201"],
-            # Xarabek 15.10.2025 da to'xtagan; Bobur da 01.02.2026 bo'shliq bor,
-            # lekin undan keyingi sanalar bazada mavjud
-            existing={"101": ["15.10.2025"], "201": ["15.10.2025", "16.12.2026"]},
-        )
-        data = [
-            {"date": "15.10.2025", "station_code": "XRB", "well_code": self.API_XARABEK, "he": 1},
-            {"date": "01.03.2026", "station_code": "XRB", "well_code": self.API_XARABEK, "he": 2},
-            {"date": "01.02.2026", "station_code": "XRB", "well_code": "Bobur bulog'i", "he": 3},
-            {"date": "16.12.2026", "station_code": "XRB", "well_code": "Bobur bulog'i", "he": 4},
-            {"date": "01.03.2026", "station_code": "XRB", "well_code": self.API_XARABEK, "he": 2},
-        ]
-        inserted = save_api_data_to_db(_FakeConn(cur), data)
-        # Xarabek 01.03.2026 (bir marta) va Bobur 01.02.2026 bo'shlig'i qo'shiladi,
-        # bazada bor sanalar va bir xil yozuvning ikkinchi nusxasi qo'shilmaydi
-        self.assertEqual(inserted, 2)
-        self.assertEqual(sorted(p[0].count("`101`") + 2 * p[0].count("`201`") for p in cur.inserts), [1, 2])
 
 
 # ═══════════════════════ Qiymatni tuzatish (6-bo'lim) ═══════════════════════
@@ -662,3 +593,69 @@ class TransferWellNameTests(SimpleTestCase):
 
     def test_unknown_well_is_error(self):
         self.assertEqual(self._columns("DJAN", "Yo'q quduq"), "Quduq topilmadi")
+
+
+# ═══════════════════════ API dan yozish (1-bo'lim) ═══════════════════════
+
+class _ApiCursor(_CopyCursor):
+    IZMERENIYA = [("Xarabek", "He", "101"), ("Xarabek", "CO2", "102"),
+                  ("Bobur bulogʻi", "He", "201"), ("Xarabek", "pH", "999")]
+
+    def execute(self, sql, params=()):
+        if sql.startswith("SELECT skvajina"):
+            self._result = self.IZMERENIYA
+        elif "information_schema" in sql:
+            self._result = [(c,) for c in ("date", "101", "102", "201")]
+        else:
+            super().execute(sql, params)
+
+    def close(self):
+        pass
+
+
+class SaveApiDataTests(SimpleTestCase):
+    XRB = XarabekApiUploadTests.API_XARABEK
+
+    def _save(self, rows, *items):
+        from .views import save_api_data_to_db
+        data = [{"station_code": "XRB", "well_code": self.XRB, **i} for i in items]
+        s = save_api_data_to_db(_AlldataConn(_ApiCursor(rows)), data)
+        return s["written"], s["existing"], s["conflict"], s["invalid"]
+
+    def test_gaps_are_filled_per_well_without_duplicates(self):
+        # Xarabek 15.10.2025 da to'xtagan; Bobur da 01.02.2026 bo'shliq bor,
+        # lekin undan keyingi sanalar bazada mavjud
+        rows = [{"date": D(2025, 10, 15), "101": 1.0, "201": 1.0}, {"date": D(2026, 12, 16), "201": 4.0}]
+        items = [
+            {"date": "15.10.2025", "he": 1},
+            {"date": "01.03.2026", "he": 2},
+            {"date": "01.02.2026", "well_code": "Bobur bulog'i", "he": 3},
+            {"date": "16.12.2026", "well_code": "Bobur bulog'i", "he": 4},
+            {"date": "01.03.2026", "he": 2},
+        ]
+        self.assertEqual(self._save(rows, *items), (2, 3, 0, 0))
+        self.assertEqual(rows[2:], [{"date": D(2026, 2, 1), "201": 3.0}, {"date": D(2026, 3, 1), "101": 2.0}])
+        self.assertEqual(self._save(rows, *items), (0, 5, 0, 0))
+        self.assertEqual(len(rows), 4)
+
+    def test_late_parameter_is_added(self):
+        rows = []
+        self._save(rows, {"date": "05.03.2026", "he": 1.0})
+        self.assertEqual(self._save(rows, {"date": "05.03.2026", "he": 1.0, "co2": 7.0}), (1, 1, 0, 0))
+        self.assertEqual(rows, [{"date": D(2026, 3, 5), "101": 1.0, "102": 7.0}])
+
+    def test_two_measurements_in_one_response_are_kept(self):
+        rows = []
+        items = [{"date": "05.03.2026", "he": 1.0}, {"date": "05.03.2026", "he": 1.4}]
+        self.assertEqual(self._save(rows, *items), (2, 0, 0, 0))
+        self.assertEqual(self._save(rows, *items), (0, 2, 0, 0))
+
+    def test_corrected_value_is_not_overwritten(self):
+        rows = [{"date": D(2026, 3, 5, 8, 30), "101": 0.5}]
+        self.assertEqual(self._save(rows, {"date": "05.03.2026", "he": 50}), (0, 0, 1, 0))
+        self.assertEqual(rows, [{"date": D(2026, 3, 5, 8, 30), "101": 0.5}])
+
+    def test_bad_value_does_not_stop_others(self):
+        rows = []
+        self.assertEqual(self._save(rows, {"date": "05.03.2026", "he": "abc", "co2": "7.5", "ph": 7}), (1, 0, 0, 2))
+        self.assertEqual(rows, [{"date": D(2026, 3, 5), "102": 7.5}])
