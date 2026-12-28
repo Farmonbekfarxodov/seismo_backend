@@ -5,7 +5,14 @@ Ishga tushirish:
     python manage.py test app_informativlik --settings=seismo_project.settings_test
 """
 
-from django.test import SimpleTestCase
+from unittest import mock
+
+from django.test import SimpleTestCase, TestCase
+from rest_framework.test import APIClient
+
+from upload_catalog_app.models import Catalog
+
+from . import api_views
 
 from .views import merge_intervals, gauss_phi, compute_q_advanced
 
@@ -91,7 +98,6 @@ from .views import (
     dedupe_same_day,
     fill_short_gaps,
     filter_long_sequences,
-    pick_magnitude_column,
 )
 
 
@@ -135,14 +141,6 @@ class FillShortGapsTests(SimpleTestCase):
         self.assertAlmostEqual(out[pd.Timestamp("2020-01-02")], 2.0)
         self.assertNotIn(pd.Timestamp("2020-02-01"), out.index)
         self.assertEqual(len(out), 5)
-
-
-class MagnitudeColumnTests(SimpleTestCase):
-    def test_prefers_exact_mb(self):
-        self.assertEqual(pick_magnitude_column(["M", "ML", "Mb"]), "Mb")
-
-    def test_falls_back_case_insensitive(self):
-        self.assertEqual(pick_magnitude_column(["date", "ml", "m"]), "m")
 
 
 class DedupeSameDayTests(SimpleTestCase):
@@ -209,3 +207,52 @@ class InformativityTests(SimpleTestCase):
         res = calculate_informativity_improved(s, eq, 5, 5, 2.0, 30, 10)
         self.assertEqual(res["anomaly_intervals"], [("2014-12-29", "2015-01-02")])
         self.assertEqual(res["m"], 1)
+
+
+class CatalogSourceTests(TestCase):
+    """Zilzilalar bazadagi katalogdan olinadi, davr katalog bilan cheklanadi."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        self.client = APIClient()
+        self.client.force_authenticate(get_user_model().objects.create_user("u", password="x"))
+
+    def _quake(self, day, mb=5.0):
+        Catalog.objects.create(Event_date=day, Event_time="01:00:00", Latitude=41.0,
+                               Longitude=71.5, Depth=10, Mb=mb, Epicenter="x")
+
+    def _analyze(self, last_day, **body):
+        s = _flat_series("2024-01-01", last_day)
+        s["2024-06-01":"2024-06-10"] = 50.0
+        s["2026-05-20":"2026-05-30"] = 50.0
+        rows = [(d + pd.Timedelta(hours=8, minutes=30), v) for d, v in s.items()]
+        engine = mock.MagicMock()
+        engine.connect.return_value.execute.return_value.fetchall.return_value = rows
+        with mock.patch.object(api_views, "get_db_engine", return_value=engine), \
+                mock.patch.object(api_views, "fetch_data", return_value=(
+                    {"S | W": {"He": "101"}}, {"W": (40.9, 71.4)})):
+            return self.client.post("/informativlik/api/analyze/", {
+                "wells": ["S | W"], "params": ["He"], "median_window": 1, **body}, format="json")
+
+    def test_recent_quake_is_counted(self):
+        self._quake("2024-01-01", mb=3.0)
+        self._quake("2024-06-15")
+        self._quake("2026-06-01")
+        self._quake("2026-12-20", mb=3.0)
+        resp = self._analyze("2026-12-27")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        row = resp.data["results"][0]
+        self.assertEqual((row["n"], row["m"]), (2, 2))
+        self.assertEqual(resp.data["meta"]["period_end"], "2026-12-20")
+
+    def test_days_outside_catalog_are_not_observed(self):
+        self._quake("2024-02-01", mb=3.0)
+        self._quake("2024-06-15")
+        self._quake("2024-12-31", mb=3.0)
+        row = self._analyze("2026-12-27").data["results"][0]
+        self.assertEqual(row["T"], (pd.Timestamp("2024-12-31") - pd.Timestamp("2024-02-01")).days + 1)
+
+    def test_empty_catalog_is_clear_error(self):
+        resp = self._analyze("2026-12-27")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("katalogi bo'sh", resp.data["error"])

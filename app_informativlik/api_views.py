@@ -4,9 +4,9 @@ app_informativlik uchun JSON API qatlami (React frontend uchun).
 Eski informativity_view'ga tegilmagan — bu fayl undagi tayyor funksiyalarni
 qayta ishlatadi: calculate_informativity_improved.
 
-MUHIM TUZATISH: eski view'da zilzilalar katalogi hardcoded yo'ldan
-o'qilardi (/home/asus/PROJECT/...) — bu yerda settings.BASE_DIR ga
-nisbatan olinadi, shuning uchun har qanday kompyuterda ishlaydi.
+Zilzilalar boshqa sahifalardagi kabi bazadagi `catalog` jadvalidan olinadi.
+Kuzatuv davri katalog qamragan sanalar bilan cheklanadi: katalogda hali yo'q
+kunlar T ga kirsa, zilzilalari n ga kirmay, natija buzilardi.
 
 Endpointlar:
   GET  /informativlik/api/options/  — quduqlar, parametrlar
@@ -20,7 +20,7 @@ import logging
 import numpy as np
 import pandas as pd
 import xlsxwriter
-from django.conf import settings
+from django.db.models import Max, Min
 from django.http import HttpResponse
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
@@ -34,18 +34,16 @@ from seismos_app.views import (
     get_db_engine,
     DEFAULT_ELEMENTS_GROUPS,
 )
+from upload_catalog_app.models import Catalog
 from .serializers import InformativityRequestSerializer, ExportRequestSerializer
 from .views import (
+    MAIN_MAGNITUDE_COLUMN,
     calculate_informativity_improved,
     dedupe_same_day,
     fill_short_gaps,
-    pick_magnitude_column,
 )
 
 logger = logging.getLogger(__name__)
-
-# Eski hardcoded yo'l o'rniga — loyiha ichidagi nisbiy yo'l
-USGS_CATALOG_PATH = settings.BASE_DIR / "static" / "shapefiles" / "USGS catalog.xlsx"
 
 # Shundan uzun bo'shliqlar interpolatsiya qilinmaydi (kuzatilmagan kun)
 MAX_GAP_DAYS = 10
@@ -62,22 +60,22 @@ def api_options(request):
     })
 
 
+def _catalog_period():
+    """Bazadagi katalogning birinchi va oxirgi zilzilasi sanasi (bo'sh bo'lsa None)."""
+    period = Catalog.objects.aggregate(first=Min("Event_date"), last=Max("Event_date"))
+    if period["first"] is None:
+        return None
+    return pd.Timestamp(period["first"]), pd.Timestamp(period["last"])
+
+
 def _load_earthquakes(min_mag, start_date, end_date):
-    """USGS katalogini o'qib, sana va magnituda bo'yicha filtrlaydi."""
-    df = pd.read_excel(USGS_CATALOG_PATH)
-    df["Event_date"] = pd.to_datetime(df["Event_date"], errors="coerce")
-
-    mag_col = pick_magnitude_column(df.columns)
-
-    df[mag_col] = pd.to_numeric(df[mag_col], errors="coerce")
-    df.dropna(subset=["Event_date", mag_col], inplace=True)
-
-    if start_date is not None:
-        df = df[df["Event_date"] >= start_date]
-    if end_date is not None:
-        df = df[df["Event_date"] <= end_date]
-    df = df[df[mag_col] >= min_mag]
-    return df, mag_col
+    """Bazadagi katalogdan sana va magnituda bo'yicha tanlangan zilzilalar."""
+    rows = Catalog.objects.filter(
+        Mb__gte=min_mag, Event_date__range=(start_date.date(), end_date.date())
+    ).order_by("Event_date", "Event_time").values("Event_date", "Latitude", "Longitude", MAIN_MAGNITUDE_COLUMN)
+    df = pd.DataFrame(list(rows), columns=["Event_date", "Latitude", "Longitude", MAIN_MAGNITUDE_COLUMN])
+    df["Event_date"] = pd.to_datetime(df["Event_date"])
+    return df
 
 
 @api_view(["POST"])
@@ -120,13 +118,16 @@ def api_analyze(request):
 
     lst_stansiya, well_coords = fetch_data()
 
-    try:
-        earthquakes_df, mag_col = _load_earthquakes(min_mag, start_date, end_date)
-    except FileNotFoundError:
+    period = _catalog_period()
+    if period is None:
         return Response(
-            {"error": f"USGS katalog fayli topilmadi: {USGS_CATALOG_PATH}"},
-            status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            {"error": "Bazadagi zilzilalar katalogi bo'sh. Avval Katalog sahifasida yuklang."},
+            status=status.HTTP_400_BAD_REQUEST,
         )
+    start_date = max(start_date, period[0]) if start_date is not None else period[0]
+    end_date = min(end_date, period[1]) if end_date is not None else period[1]
+
+    earthquakes_df = _load_earthquakes(min_mag, start_date, end_date)
     if earthquakes_df.empty:
         return Response(
             {"error": "Tanlangan parametrlar bo'yicha zilzilalar topilmadi."},
@@ -155,10 +156,10 @@ def api_analyze(request):
             )
             with np.errstate(divide="ignore", invalid="ignore"):
                 eq["M/lgR"] = np.where(
-                    eq["R(km)"] > 1, eq[mag_col] / np.log10(eq["R(km)"]), np.nan
+                    eq["R(km)"] > 1, eq[MAIN_MAGNITUDE_COLUMN] / np.log10(eq["R(km)"]), np.nan
                 )
             eq = eq[eq["M/lgR"] >= min_mlgr]
-            eq = dedupe_same_day(eq, mag_col)
+            eq = dedupe_same_day(eq, MAIN_MAGNITUDE_COLUMN)
             if eq.empty:
                 continue
 
@@ -180,10 +181,9 @@ def api_analyze(request):
                 df = pd.DataFrame(data, columns=["date", "value"])
                 df["date"] = pd.to_datetime(df["date"], errors="coerce")
                 df.dropna(subset=["date", "value"], inplace=True)
-                if start_date is not None:
-                    df = df[df["date"] >= start_date]
-                if end_date is not None:
-                    df = df[df["date"] <= end_date]
+                # Oxirgi kun to'liq kiradi (o'lchov 08:30 da bo'lsa ham)
+                df = df[(df["date"] >= start_date)
+                        & (df["date"] < end_date + pd.Timedelta(days=1))]
                 if df.empty:
                     continue
 
@@ -253,7 +253,7 @@ def api_analyze(request):
                 eq_list = [
                     {
                         "date": row["Event_date"].strftime("%Y-%m-%d"),
-                        "mb": round(float(row[mag_col]), 2),
+                        "mb": round(float(row[MAIN_MAGNITUDE_COLUMN]), 2),
                         "captured": idx in captured,
                     }
                     for idx, row in used.iterrows()
@@ -311,6 +311,8 @@ def api_analyze(request):
             "timedelta_before": timedelta_before, "timedelta_after": timedelta_after,
             "max_gap_days": MAX_GAP_DAYS,
             "min_mag": min_mag, "min_mlgr": min_mlgr,
+            "period_start": start_date.strftime("%Y-%m-%d"),
+            "period_end": end_date.strftime("%Y-%m-%d"),
         },
     })
 

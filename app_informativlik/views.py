@@ -185,21 +185,6 @@ def fill_short_gaps(series, max_gap_days):
     return daily.dropna()
 
 
-def pick_magnitude_column(columns):
-    """
-    Katalogdagi magnituda ustunini tanlaydi. Avval aynan "Mb", keyin
-    katta-kichik harfga qaramay mb, m, ml (shu tartibda).
-    """
-    cols = list(columns)
-    if MAIN_MAGNITUDE_COLUMN in cols:
-        return MAIN_MAGNITUDE_COLUMN
-    lower = {c.lower(): c for c in cols if isinstance(c, str)}
-    for name in ("mb", "m", "ml"):
-        if name in lower:
-            return lower[name]
-    return MAIN_MAGNITUDE_COLUMN
-
-
 def dedupe_same_day(earthquakes_df, mag_col, date_col=DATE_COLUMN):
     """
     Bir kunda bir nechta zilzila bo'lsa, eng kattasini qoldiradi
