@@ -6,7 +6,6 @@ from datetime import datetime
 from dateutil.relativedelta import relativedelta
 from django.core.cache import cache
 from sqlalchemy import create_engine, text
-from decouple import config as env_config
 import re
 
 from rest_framework.decorators import api_view, permission_classes
@@ -15,6 +14,7 @@ from rest_framework.response import Response
 from rest_framework import status
 
 from seismos_app.cache_version import ALLDATA, get_version
+from seismos_app.db_url import get_db_url
 from .models import AnomalyRecord
 from .serializers import AnomalyRecordSerializer
 
@@ -37,15 +37,6 @@ def get_all_parameters():
     for group_name, params_list in DEFAULT_ELEMENTS_GROUPS.items():
         all_params.extend(params_list)
     return sorted(list(set(all_params)))
-
-
-def get_db_config():
-    return {
-        'db': env_config('DB_NAME'),
-        'user': env_config('DB_USER'),
-        'psw': env_config('DB_PASSWORD'),
-        'ip': env_config('DB_HOST', default='localhost')
-    }
 
 
 def daily_median(df):
@@ -78,10 +69,7 @@ def get_parameter_data_for_period(ssdi_id, time_period_months):
             logger.warning(f"Invalid ssdi_id provided: {ssdi_id}")
             return pd.DataFrame()
 
-        config = get_db_config()
-        engine = create_engine(
-            f"mysql+mysqlconnector://{config['user']}:{config['psw']}@{config['ip']}/{config['db']}"
-        )
+        engine = create_engine(get_db_url())
         conn = engine.connect()
 
         today = datetime.now().date()

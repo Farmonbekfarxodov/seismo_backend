@@ -179,9 +179,10 @@ PASSWORD_MAG = config("PASS_WORD_MAG")
 
 # ✅ Asosiy DB credentials
 DB_HOST = config("DB_HOST", default="localhost")
-DB_USER = config("DB_USER", default="root")
-DB_PASSWORD = config("DB_PASSWORD", default="1111")
-DB_NAME = config("DB_NAME", default="seismik")
+DB_PORT = int(config("DB_PORT", default="3306") or 3306)
+DB_USER = config("DB_USER")
+DB_PASSWORD = config("DB_PASSWORD")
+DB_NAME = config("DB_NAME")
 
 # ✅ Yangi (ko'chirish uchun) DB credentials
 NEW_DB_HOST = config("NEW_DB_HOST", default="localhost")
@@ -196,6 +197,7 @@ def get_db_connection():
     """Asosiy bazaga ulanish"""
     return mysql.connector.connect(
         host=DB_HOST,
+        port=DB_PORT,
         user=DB_USER,
         password=DB_PASSWORD,
         database=DB_NAME,

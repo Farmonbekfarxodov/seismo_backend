@@ -160,11 +160,16 @@ CACHES = {
             },
             'SOCKET_CONNECT_TIMEOUT': 5,
             'SOCKET_TIMEOUT': 5,
+            # Redis o'chsa sahifalar 500 bermaydi, ma'lumot keshsiz bazadan olinadi
+            'IGNORE_EXCEPTIONS': True,
         },
         'KEY_PREFIX': 'seismo',
         'TIMEOUT': 3600,
     }
 }
+
+# Yashirilgan Redis xatolari logga tushadi
+DJANGO_REDIS_LOG_IGNORED_EXCEPTIONS = True
 
 AUTH_PASSWORD_VALIDATORS = [
     {

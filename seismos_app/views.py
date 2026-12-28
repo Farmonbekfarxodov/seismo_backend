@@ -5,10 +5,10 @@ import numpy as np
 
 from math import pi
 from sqlalchemy import create_engine
-from decouple import config as env_config
 from typing import Dict, Tuple, List, Optional
 from django.core.cache import cache
 from .cache_version import CATALOG, get_version
+from .db_url import get_db_url
 from sqlalchemy.pool import QueuePool
 from threading import Lock
 
@@ -62,20 +62,6 @@ _engine_lock = Lock()
 
 
 # Database Utilities
-def get_db_config():
-    try:
-        return{
-            'db':env_config('DB_NAME'),
-            'user':env_config('DB_USER'),
-            'psw': env_config('DB_PASSWORD'),
-            'ip': env_config('DB_HOST', default='localhost')
-        }
-    except Exception as e:
-        logging.error(f"Database configuration error: {e}")
-        logging.error(f"Make sure .env file exists and contains NAME, USER, PASSWORD, HOST")
-        raise
-
-
 def get_db_engine():
     """
     ✅ SINGLETON: Bitta engine yaratish va qayta ishlatish
@@ -88,10 +74,8 @@ def get_db_engine():
             # Double-check locking
             if _global_engine is None:
                 try:
-                    config = get_db_config()
-
                     _global_engine = create_engine(
-                        f"mysql+mysqlconnector://{config['user']}:{config['psw']}@{config['ip']}/{config['db']}",
+                        get_db_url(),
 
                         # ✅ Connection pooling settings
                         poolclass=QueuePool,
