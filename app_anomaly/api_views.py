@@ -288,6 +288,13 @@ def api_analyze(request):
                 a for a in all_anomalies if a["end_date"] >= filter_start_date
             ]
             if not recent_anomalies:
+                # Qiymat tuzatilgan yoki anomaliya eskirgan — tarixda faol qolmasin
+                AnomalyRecord.objects.filter(
+                    skvajina=well_name, parameter=param,
+                    time_period_months=time_period,
+                    anomaly_duration_days=anomaly_duration,
+                    recent_days_filter=recent_days, is_active=True,
+                ).update(is_active=False)
                 continue
 
             anomalous_wells_dict.setdefault(well_name, []).append(param)

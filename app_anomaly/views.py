@@ -14,6 +14,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
 
+from seismos_app.cache_version import ALLDATA, get_version
 from .models import AnomalyRecord
 from .serializers import AnomalyRecordSerializer
 
@@ -58,7 +59,7 @@ def daily_median(df):
 
 def get_parameter_data_for_period(ssdi_id, time_period_months):
     try:
-        cache_key = f"param_{ssdi_id}_{time_period_months}"
+        cache_key = f"param_{ssdi_id}_{time_period_months}_{datetime.now().date()}_{get_version(ALLDATA)}"
         cached = cache.get(cache_key)
         if cached is not None:
             return cached

@@ -9,6 +9,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
 
+from seismos_app.cache_version import CATALOG, bump_version
 from .models import Catalog
 from .serializers import CatalogSerializer, ManualEntrySerializer
 
@@ -217,6 +218,7 @@ def upload_catalog(request):
         )
 
     new_count, incomplete = save_data_to_db(data, since)
+    bump_version(CATALOG)
     message = f"{new_count} ta yangi ma'lumot qo'shildi." if new_count > 0 else "Yangi ma'lumotlar yo'q."
     if incomplete:
         message += f" {incomplete} ta yozuv to'liq emas (sana, vaqt, koordinata, chuqurlik yoki magnituda yo'q), o'tkazib yuborildi."
@@ -255,6 +257,7 @@ def upload_from_file(request):
             )
 
         added_count, errors = save_file_data_to_db(df)
+        bump_version(CATALOG)
 
         return Response({
             "success": True,
@@ -444,6 +447,7 @@ def manual_entry(request):
         )
 
     instance = serializer.save()
+    bump_version(CATALOG)
     return Response({
         "success": True,
         "message": "Ma'lumot muvaffaqiyatli qo'shildi.",

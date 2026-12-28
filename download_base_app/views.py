@@ -14,6 +14,7 @@ from decouple import config
 from datetime import timedelta
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
+from seismos_app.cache_version import ALLDATA, bump_version
 from .alldata import copy_rows, fill_missing_dates, write_values
 from .serializers import (
     MagnitkaSyncRequestSerializer,
@@ -1198,6 +1199,7 @@ def upload_api(request):
         conn = get_db_connection()
         stats = save_api_data_to_db(conn, all_data)
         conn.close()
+        bump_version(ALLDATA)
 
         message = f"API orqali {stats['written']} ta qiymat yozildi."
         if stats["existing"]:
@@ -1228,6 +1230,7 @@ def upload_excel(request):
         conn = get_db_connection()
         totals = save_excel_files_to_db(conn, file)
         conn.close()
+        bump_version(ALLDATA)
 
         return JsonResponse({"success": True, "message": _excel_result_message(totals)})
 
@@ -1660,6 +1663,7 @@ def correct_value(request):
             )
         finally:
             conn.close()
+        bump_version(ALLDATA)
         when = v["datetime"].strftime("%Y-%m-%d %H:%M:%S")
         # Kim, qachon, nimani o'zgartirgani logda qoladi
         logger.info(

@@ -103,3 +103,11 @@ class SeriesMapTests(TestCase):
 
     def test_quakes_at_same_place_are_all_on_map(self):
         self.assertEqual(self._counts(), (2, 2))
+
+    def test_new_quake_is_visible_immediately(self):
+        self._counts()
+        resp = self.client.post("/catalog-list/manual-entry/", {
+            "event_date": "2026-03-09", "event_time": "02:00:00", "latitude": 40.9,
+            "longitude": 71.7, "depth": 10, "magnitude": 6, "epicenter": "x"}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(self._counts(), (3, 3))

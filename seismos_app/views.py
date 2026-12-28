@@ -8,6 +8,7 @@ from sqlalchemy import create_engine
 from decouple import config as env_config
 from typing import Dict, Tuple, List, Optional
 from django.core.cache import cache
+from .cache_version import CATALOG, get_version
 from sqlalchemy.pool import QueuePool
 from threading import Lock
 
@@ -336,7 +337,7 @@ def fetch_and_filter_earthquakes(
     """
     ✅ OPTIMIZED: dtype va vectorization
     """
-    cache_key = f'earthquakes_{min_mag}_{start_date}_{end_date}'
+    cache_key = f'earthquakes_{min_mag}_{start_date}_{end_date}_{get_version(CATALOG)}'
     cached = cache.get(cache_key)
 
     if cached is not None:

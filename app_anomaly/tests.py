@@ -5,10 +5,17 @@ Ishga tushirish:
     python manage.py test app_anomaly --settings=seismo_project.settings_test
 """
 
-import pandas as pd
-from django.test import SimpleTestCase
+from unittest import mock
 
+import pandas as pd
+from django.contrib.auth import get_user_model
+from django.core.cache import cache
+from django.test import SimpleTestCase, TestCase
+from rest_framework.test import APIClient
+
+from . import api_views, views
 from .api_views import _anomaly_segments
+from .models import AnomalyRecord
 from .views import daily_median, detect_anomalies_in_data
 
 
@@ -113,3 +120,41 @@ class DetectAnomaliesTests(SimpleTestCase):
         dates = list(pd.to_datetime(["2026-01-01", "2026-01-02", "2026-04-01", "2026-04-02"]))
         segments = _anomaly_segments(dates, [50, 51, 52, 53], 20, 0, pd.Timestamp("2025-01-01"))
         self.assertEqual([len(s["dates"]) for s in segments], [2, 2])
+
+
+class AnomalyAfterCorrectionTests(TestCase):
+    """Qiymat tuzatilgach anomaliya darhol yo'qoladi va tarixda faol qolmaydi."""
+
+    def test_corrected_value_clears_anomaly(self):
+        today = pd.Timestamp.now().normalize()
+        values = {today - pd.Timedelta(days=i): 100.0 if i in (1, 2, 3) else 10.0 + i % 3
+                  for i in range(60)}
+        engine = mock.MagicMock()
+        engine.connect.return_value.execute.return_value.fetchall.side_effect = \
+            lambda: list(values.items())
+        client = APIClient()
+        client.force_authenticate(get_user_model().objects.create_user("u", password="x"))
+
+        def analyze():
+            with mock.patch.object(views, "create_engine", return_value=engine), \
+                    mock.patch.object(api_views, "fetch_data", return_value=(
+                        {"S | W": {"He": "101"}}, {"W": (40.9, 71.4)})):
+                resp = client.post("/anomaly/api/analyze/",
+                                   {"wells": ["S | W"], "parameters": ["He"]}, format="json")
+            return len(resp.data["results"]), AnomalyRecord.objects.filter(is_active=True).count()
+
+        cache.clear()
+        self.assertEqual(analyze(), (1, 1))
+        for day in values:
+            values[day] = min(values[day], 11.0)
+        self.assertEqual(analyze(), (1, 1))  # yozish bildirilmagan — kesh ishlaydi
+
+        day = (today - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+        with mock.patch("download_base_app.views.get_db_connection"), \
+                mock.patch("download_base_app.views.update_cell_value",
+                           return_value=("101", 100.0, 11.0, "updated")):
+            resp = client.post("/upload/correct/", {
+                "station": "S", "well": "W", "param": "He", "date": day,
+                "old_value": 100, "new_value": 11}, format="json")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(analyze(), (0, 0))
