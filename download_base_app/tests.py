@@ -659,3 +659,48 @@ class SaveApiDataTests(SimpleTestCase):
         rows = []
         self.assertEqual(self._save(rows, {"date": "05.03.2026", "he": "abc", "co2": "7.5", "ph": 7}), (1, 0, 0, 2))
         self.assertEqual(rows, [{"date": D(2026, 3, 5), "102": 7.5}])
+
+
+# ═══════════════════════ Magnitka yuklash (4-bo'lim) ═══════════════════════
+
+import requests
+
+
+class MagnitkaUploadTests(SimpleTestCase):
+    def test_503_is_retried(self):
+        from . import views
+        bad, good = requests.Response(), requests.Response()
+        bad.status_code, good.status_code = 503, 200
+        good._content = b'{"result": {"data": [{"x": 1}]}}'
+        with mock.patch.object(views.requests, "get", side_effect=[bad, bad, good]) as get, \
+                mock.patch.object(views.time, "sleep"):
+            data = views.fetch_magnitka_chunk("2026-01-01", "2026-01-07", "t")
+        self.assertEqual((data, get.call_count), ([{"x": 1}], 3))
+
+    def _upload(self, chunks):
+        from rest_framework.test import APIRequestFactory, force_authenticate
+        from . import views
+        request = APIRequestFactory().post(
+            "/upload/magnitka/", {"date_start": "2026-01-01", "date_end": "2026-01-21"}, format="json")
+        force_authenticate(request, user=mock.Mock(is_authenticated=True))
+        with mock.patch.object(views, "get_auth_token_magnitka", return_value=("t", None)), \
+                mock.patch.object(views, "fetch_magnitka_chunk", side_effect=chunks), \
+                mock.patch.object(views.time, "sleep"), \
+                mock.patch.object(views, "get_db_connection"), \
+                mock.patch.object(views, "sync_stations"), \
+                mock.patch.object(views, "save_to_measurements", side_effect=lambda c, d: len(d)):
+            response = views.upload_measurements(request)
+        return response.status_code, json.loads(response.content)
+
+    def test_full_load_is_success(self):
+        status, body = self._upload([[{"x": 1}]] * 3)
+        self.assertEqual((status, body["success"], body["processed"]), (200, True, 3))
+
+    def test_partial_load_names_missing_dates(self):
+        status, body = self._upload([[{"x": 1}], None, [{"x": 1}]])
+        self.assertEqual((status, body["success"], body["processed"]), (200, False, 2))
+        self.assertIn("2026-01-08 – 2026-01-14", body["message"])
+
+    def test_nothing_loaded_is_502(self):
+        status, body = self._upload([None] * 3)
+        self.assertEqual((status, body["success"]), (502, False))

@@ -431,7 +431,7 @@ def fetch_magnitka_chunk(date_start, date_end, token, station_code=None, max_ret
                 break
 
             except requests.exceptions.HTTPError as e:
-                status = e.response.status_code if e.response else None
+                status = e.response.status_code if e.response is not None else None
 
                 # vaqtinchalik server xatolari -> retry
                 if status in (502, 503, 504):
@@ -510,6 +510,8 @@ def fetch_magnitka_from_api(date_start, date_end, token, station_code=None, chun
     """
     Katta sana oralig'ini haftalik (7 kunlik) bo'lib, pagination bilan yuklaydi.
     Agar API timeout bersa, chunk_days=3 yoki chunk_days=1 qilib kamaytiring.
+
+    Qaytaradi: (yozuvlar, yuklanmagan_oraliqlar). Umumiy xatoda (None, []).
     """
     all_data = []
 
@@ -548,11 +550,11 @@ def fetch_magnitka_from_api(date_start, date_end, token, station_code=None, chun
             logger.warning(f"⚠️ Yuklanmagan chunklar: {failed_chunks}")
 
         logger.info(f"🎯 Magnitka API dan jami {len(all_data)} ta yozuv olindi")
-        return all_data
+        return all_data, failed_chunks
 
     except Exception as e:
         logger.error(f"❌ fetch_magnitka_from_api umumiy xato: {e}", exc_info=True)
-        return None
+        return None, []
 
 
 def save_api_data_to_db(connection, data_list):
@@ -1033,7 +1035,10 @@ def upload_measurements(request):
             return JsonResponse({"success": False, "message": token_xatosi}, status=502)
 
         logger.info(f"✅ Token olindi. API dan ma'lumot olinmoqda ({chunk_days} kunlik chunk)...")
-        api_data = fetch_magnitka_from_api(date_start, date_end, token, station_code, chunk_days=chunk_days)
+        api_data, failed_chunks = fetch_magnitka_from_api(
+            date_start, date_end, token, station_code, chunk_days=chunk_days
+        )
+        failed_text = ", ".join(f"{a} – {b}" for a, b in failed_chunks)
 
         if api_data is None:
             logger.error("❌ API dan olishda xato!")
@@ -1041,6 +1046,13 @@ def upload_measurements(request):
                 "success": False,
                 "message": "API dan olishda xato. Log faylini tekshiring."
             }, status=500)
+
+        if not api_data and failed_chunks:
+            return JsonResponse({
+                "success": False,
+                "failed_ranges": failed_chunks,
+                "message": f"{API_NOMI} dan yuklab bo'lmadi: {failed_text}. Keyinroq urinib ko'ring."
+            }, status=502)
 
         if not api_data:
             logger.warning("⚠️ API bo'sh javob berdi")
@@ -1060,6 +1072,17 @@ def upload_measurements(request):
         conn.close()
 
         logger.info(f"✅ Muvaffaqiyat! {inserted} ta yozuv qayta ishlandi")
+
+        if failed_chunks:
+            # Olingani yozildi, lekin to'liq emas — foydalanuvchi buni ko'rishi kerak
+            return JsonResponse({
+                "success": False,
+                "processed": inserted,
+                "failed_ranges": failed_chunks,
+                "message": f"To'liq yuklanmadi. {inserted} ta yozuv saqlandi, "
+                           f"lekin bu sanalar yuklanmadi: {failed_text}. "
+                           f"Shu sanalarni qayta yuklang."
+            })
 
         return JsonResponse({
             "success": True,
