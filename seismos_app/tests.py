@@ -68,3 +68,38 @@ class SeriesEndDateTests(SimpleTestCase):
         series = api_views._load_series(
             conn, "101", pd.Timestamp("2026-03-08"), pd.Timestamp("2026-03-10"), None)
         self.assertEqual(series["dates"], ["2026-03-08", "2026-03-09", "2026-03-10"])
+
+
+class SeriesMapTests(TestCase):
+    """/seismos/api/series/ — xarita, grafik va kesh."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from django.core.cache import cache
+        from rest_framework.test import APIClient
+        cache.clear()
+        self.client = APIClient()
+        self.client.force_authenticate(get_user_model().objects.create_user("u", password="x"))
+        for day in ("2026-03-02", "2026-03-07"):
+            self._quake(day)
+
+    def _quake(self, day):
+        from upload_catalog_app.models import Catalog
+        Catalog.objects.create(Event_date=day, Event_time="01:00:00", Latitude=40.9,
+                               Longitude=71.6, Depth=10, Mb=5, Epicenter="x")
+
+    def _counts(self):
+        engine = mock.MagicMock()
+        engine.connect.return_value.execute.return_value.fetchall.return_value = [
+            (pd.Timestamp(2026, 3, d), float(d)) for d in range(1, 11)]
+        with mock.patch.object(api_views, "get_db_engine", return_value=engine), \
+                mock.patch.object(api_views, "fetch_data", return_value=(
+                    {"S | W": {"He": "101"}, "S | V": {"He": "102"}},
+                    {"W": (40.9, 71.4), "V": (40.8, 71.5)})):
+            data = self.client.post("/seismos/api/series/", {
+                "selected_keys": ["S | W", "S | V"], "selected_params": ["He"],
+                "start_date": "2026-03-01", "end_date": "2026-03-10"}, format="json").data
+        return len(data["series"][0]["earthquakes"]), len(data["map"]["earthquakes"])
+
+    def test_quakes_at_same_place_are_all_on_map(self):
+        self.assertEqual(self._counts(), (2, 2))

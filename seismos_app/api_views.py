@@ -359,7 +359,7 @@ def api_series(request):
 
     series_out = []
     # Xarita uchun: har quduq zilzilalarini (grafik bilan AYNAN bir xil
-    # filtrlangan) to'playmiz — koordinata bo'yicha, dublikatsiz
+    # filtrlangan) to'playmiz — vaqt va koordinata bo'yicha, dublikatsiz
     map_eq_by_coord = {}
     engine = get_db_engine()
     conn = engine.connect()
@@ -374,11 +374,11 @@ def api_series(request):
                 well_earthquakes = _earthquakes_for_well(
                     eq_df, coords[0], coords[1], min_mag, min_mlgr, filter_mode
                 )
-                # Xarita uchun: shu quduq zilzilalarini koordinata bo'yicha
-                # to'playmiz. Bir zilzila bir necha quduqqa yaqin bo'lsa,
+                # Xarita uchun: shu quduq zilzilalarini vaqt va koordinata bo'yicha
+                # to'playmiz (bir joydagi turli zilzilalar alohida qoladi). Bir zilzila bir necha quduqqa yaqin bo'lsa,
                 # eng katta M/lgR (eng yaqin) qiymatli nusxa qoladi.
                 for we in well_earthquakes:
-                    ck = (round(we["lat"], 4), round(we["lon"], 4))
+                    ck = (we["datetime"], round(we["lat"], 4), round(we["lon"], 4))
                     prev = map_eq_by_coord.get(ck)
                     if prev is None or (we.get("mlgr") or 0) > (prev.get("mlgr") or 0):
                         map_eq_by_coord[ck] = we
