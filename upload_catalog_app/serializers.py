@@ -11,6 +11,19 @@ class CatalogSerializer(serializers.ModelSerializer):
         ]
 
 
+class CatalogSearchSerializer(serializers.Serializer):
+    """Qidiruv sanalari. Bo'sh qiymat filtr yo'q degani."""
+
+    start_date = serializers.DateField(required=False)
+    end_date = serializers.DateField(required=False)
+
+    def validate(self, attrs):
+        start, end = attrs.get("start_date"), attrs.get("end_date")
+        if start and end and start > end:
+            raise serializers.ValidationError("Boshlanish sanasi tugash sanasidan keyin.")
+        return attrs
+
+
 class ManualEntrySerializer(serializers.ModelSerializer):
     """Qo'lda kiritish uchun — qiymatlarni validatsiya qiladi."""
 

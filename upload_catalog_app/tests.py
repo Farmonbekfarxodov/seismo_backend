@@ -11,8 +11,11 @@ Test bazasida `catalog` jadvalini app_magnitka migratsiyasi ochadi.
 import datetime
 from unittest import mock
 
+from django.contrib.auth import get_user_model
 from django.test import SimpleTestCase, TestCase
+from django.urls import reverse
 from rest_framework import serializers
+from rest_framework.test import APIClient
 
 from . import views
 from .models import Catalog
@@ -117,3 +120,29 @@ class CatalogFetchTests(SimpleTestCase):
     def test_unsorted_pages_are_read_to_the_end(self):
         pages = [[_item("01.11.2025"), _item("20.12.2025")], [_item("02.03.2026")]]
         self.assertEqual(self._fetch(pages, datetime.date(2026, 1, 1)), (3, 2))
+
+
+class CatalogSearchTests(TestCase):
+    def setUp(self):
+        user = get_user_model().objects.create_user(username="qidiruv", password="x")
+        self.client = APIClient()
+        self.client.force_authenticate(user)
+        for day in (1, 2, 3):
+            Catalog.objects.create(Event_date=datetime.date(2026, 3, day), Event_time=datetime.time(1),
+                                   Latitude=41, Longitude=71, Depth=10, Mb=5, Epicenter="x")
+
+    def _get(self, **params):
+        return self.client.get(reverse("catalog:catalog_list"), params)
+
+    def test_bad_dates_return_400(self):
+        for params in ({"start_date": "abc"}, {"end_date": "2026-02-31"},
+                       {"start_date": "2026-03-03", "end_date": "2026-03-01"}):
+            self.assertEqual(self._get(**params).status_code, 400, params)
+
+    def test_range_includes_both_ends(self):
+        data = self._get(start_date="2026-03-02", end_date="2026-03-03").json()
+        self.assertEqual(data["count"], 2)
+
+    def test_empty_dates_mean_no_filter(self):
+        data = self._get(start_date="", end_date="").json()
+        self.assertEqual((data["count"], data["filtered"]), (3, False))

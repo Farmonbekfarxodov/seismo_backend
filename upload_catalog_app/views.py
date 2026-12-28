@@ -11,7 +11,7 @@ from rest_framework import status
 
 from seismos_app.cache_version import CATALOG, bump_version
 from .models import Catalog
-from .serializers import CatalogSerializer, ManualEntrySerializer
+from .serializers import CatalogSearchSerializer, CatalogSerializer, ManualEntrySerializer
 
 DATA_URL = "https://api.smrm.uz/api/earthquakes/central-asia"
 
@@ -176,8 +176,17 @@ def save_data_to_db(data_list, since=None):
 @permission_classes([IsAuthenticated])
 def catalog_list(request):
     """GET /api/catalog/  — so'nggi 20 ta yozuv + sana oralig'i."""
-    start_date = request.query_params.get("start_date")
-    end_date = request.query_params.get("end_date")
+    search = CatalogSearchSerializer(
+        data={k: v for k, v in request.query_params.items() if v}
+    )
+    if not search.is_valid():
+        return Response(
+            {"message": "Sana noto'g'ri. YYYY-MM-DD ko'rinishida kiriting.",
+             "errors": search.errors},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    start_date = search.validated_data.get("start_date")
+    end_date = search.validated_data.get("end_date")
     all_records = Catalog.objects.all().order_by("-Event_date", "-Event_time")
 
     #Sana oralig'i bo'yicha filtrlash
@@ -200,7 +209,7 @@ def catalog_list(request):
         "start_date": date_range["start_date"],
         "end_date": date_range["end_date"],
         "filtered": bool(start_date or end_date),
-        "count": len(records) if (start_date or end_date) else 20
+        "count": len(records)
     })
 
 
