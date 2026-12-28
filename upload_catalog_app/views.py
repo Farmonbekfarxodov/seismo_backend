@@ -67,34 +67,56 @@ def _is_near_duplicate(candidate_date, candidate_time, lat, lon, existing_same_d
     return False
 
 
-def fetch_data_from_api(params):
-    all_data = []
-    url = DATA_URL
-    try:
-        while url:
-            response = requests.get(url, params=params, timeout=30)
-            response.raise_for_status()
-            response_data = response.json()
+# Bazadagi oxirgi zilziladan shuncha kun oldingi yozuvlar ham qayta
+# tekshiriladi: ba'zi zilzilalar API'ga kechikib qo'shiladi.
+LOOKBACK_DAYS = 60
 
-            if response_data and response_data.get('result'):
-                data = response_data['result'].get('data', [])
-                all_data.extend(data)
-                url = response_data['result'].get('next_page_url')
-                params = {}
-            else:
-                break
-        return all_data
+
+def _parse_api_date(value):
+    try:
+        return datetime.datetime.strptime(value, "%d.%m.%Y").date()
+    except (ValueError, TypeError):
+        return None
+
+
+def _load_from_date():
+    """Shu sanadan oldingi yozuvlar o'qilmaydi (baza bo'sh bo'lsa None)."""
+    last_date = Catalog.objects.aggregate(last=Max("Event_date"))["last"]
+    return last_date - datetime.timedelta(days=LOOKBACK_DAYS) if last_date else None
+
+
+def _is_past(page, since):
+    """Sahifa yangidan eskiga tartiblangan va butunlay `since` dan oldinmi."""
+    dates = [_parse_api_date(item.get("date")) for item in page]
+    return (
+        since is not None and bool(dates) and None not in dates
+        and dates == sorted(dates, reverse=True) and dates[0] < since
+    )
+
+
+def fetch_data_from_api(params, since=None):
+    """Yozuvlarni sahifalab oladi, `since` dan eskilariga yetganda to'xtaydi."""
+    all_data = []
+    page = 1
+    try:
+        while True:
+            response = requests.get(DATA_URL, params={**params, "page": page}, timeout=30)
+            response.raise_for_status()
+            result = (response.json() or {}).get("result") or {}
+            data = result.get("data", [])
+            all_data.extend(data)
+            if not data or not result.get("next_page_url") or _is_past(data, since):
+                return all_data
+            page += 1
     except (requests.exceptions.RequestException, json.JSONDecodeError) as e:
         print(f"API dan ma'lumot olishda xato: {e}")
         return None
 
 
-def save_data_to_db(data_list):
-    if not data_list:
-        return 0
-
-    last_record = Catalog.objects.order_by("-Event_date", "-Event_time").first()
+def save_data_to_db(data_list, since=None):
+    """Yangi zilzilalarni saqlaydi. (qo'shilgan, to'liq bo'lmagan) sonini qaytaradi."""
     rows_to_create = []
+    incomplete = 0
 
     # Kun bo'yicha keshlangan mavjud yozuvlar — yaqin-dublikat tekshiruvi
     # uchun (bir necha soniya farqli, ba'zan boshqa magnitudali "bir xil
@@ -102,26 +124,21 @@ def save_data_to_db(data_list):
     existing_by_day = {}
 
     for item in data_list:
-        try:
-            formatted_date_naive = datetime.datetime.strptime(item.get("date"), "%d.%m.%Y").date()
-        except (ValueError, TypeError):
+        formatted_date_naive = _parse_api_date(item.get("date"))
+        if formatted_date_naive and since and formatted_date_naive < since:
             continue
 
         try:
             formatted_time = datetime.datetime.strptime(item.get("time"), "%H:%M:%S").time()
-        except (ValueError, TypeError):
+            lat, lon, depth, magnitude = (
+                float(item.get(k)) for k in ("latitude", "longitude", "depth", "magnitude")
+            )
+        except (TypeError, ValueError):
             formatted_time = None
 
-        if last_record and (
-                formatted_date_naive < last_record.Event_date or
-                (formatted_date_naive == last_record.Event_date and formatted_time <= last_record.Event_time)
-        ):
-            continue
-
-        try:
-            lat = float(item.get('latitude'))
-            lon = float(item.get('longitude'))
-        except (TypeError, ValueError):
+        # Bitta to'liq bo'lmagan yozuv qolganlarini to'xtatib qo'ymasligi kerak
+        if formatted_date_naive is None or formatted_time is None:
+            incomplete += 1
             continue
 
         if formatted_date_naive not in existing_by_day:
@@ -138,9 +155,9 @@ def save_data_to_db(data_list):
             Event_time=formatted_time,
             Latitude=lat,
             Longitude=lon,
-            Depth=float(item.get('depth')),
-            Mb=float(item.get('magnitude')),
-            Epicenter=normalize_mixed_script(item.get('epicenter')),
+            Depth=depth,
+            Mb=magnitude,
+            Epicenter=normalize_mixed_script(item.get('epicenter')) or "",
         )
         rows_to_create.append(new_record)
         # Shu partiya ichida ham takrorlanmasin (API bir marta chaqirilib
@@ -151,7 +168,7 @@ def save_data_to_db(data_list):
 
     rows_to_create.sort(key=lambda r: (r.Event_date, r.Event_time))
     Catalog.objects.bulk_create(rows_to_create)
-    return len(rows_to_create)
+    return len(rows_to_create), incomplete
 
 
 @api_view(['GET'])
@@ -190,8 +207,8 @@ def catalog_list(request):
 @permission_classes([IsAuthenticated])
 def upload_catalog(request):
     """POST /api/catalog/upload-catalog/ — tashqi API'dan zilzilalarni tortib olish."""
-    params = {"sort": "datetime_desc", "per_page": 50, "page": 1}
-    data = fetch_data_from_api(params)
+    since = _load_from_date()
+    data = fetch_data_from_api({"sort": "datetime_desc", "per_page": 50}, since)
 
     if data is None:
         return Response(
@@ -199,12 +216,16 @@ def upload_catalog(request):
             status=status.HTTP_502_BAD_GATEWAY,
         )
 
-    new_count = save_data_to_db(data)
+    new_count, incomplete = save_data_to_db(data, since)
+    message = f"{new_count} ta yangi ma'lumot qo'shildi." if new_count > 0 else "Yangi ma'lumotlar yo'q."
+    if incomplete:
+        message += f" {incomplete} ta yozuv to'liq emas (sana, vaqt, koordinata, chuqurlik yoki magnituda yo'q), o'tkazib yuborildi."
 
     return Response({
         "success": True,
         "added": new_count,
-        "message": f"{new_count} ta yangi ma'lumot qo'shildi." if new_count > 0 else "Yangi ma'lumotlar yo'q.",
+        "incomplete": incomplete,
+        "message": message,
     })
 
 
