@@ -528,3 +528,89 @@ class FileUploadTests(SimpleTestCase):
         report = process_spm_file(f, f.name, cur, _AlldataConn(cur), "db")
         self.assertEqual([(p["name"], p["updated"]) for p in report["params"]], [("He", 2)])
         self.assertEqual([r["101"] for r in rows], [5.5, 0.0])
+
+
+# ═══════════════════════ Geoseysmoga ko'chirish (3-bo'lim) ═══════════════════════
+
+import re
+
+import mysql.connector
+
+
+class _CopyCursor:
+    """Manzil alldata jadvalining xotiradagi nusxasi (unique=True — date UNIQUE)."""
+
+    def __init__(self, rows, unique=False):
+        self.rows, self.unique = rows, unique
+
+    def execute(self, sql, params=()):
+        cols = [c for c in re.findall(r"`(\w+)`", sql.split(" WHERE ")[0])]
+        if sql.startswith("SELECT date"):
+            lo, hi = params
+            self._result = [(r["date"], *(r.get(c) for c in cols))
+                            for r in self.rows if lo <= r["date"] < hi]
+        elif sql.startswith("UPDATE alldata"):
+            *values, when = params
+            target = next((r for r in self.rows if r["date"] == when
+                           and all(r.get(c) is None for c in cols)), None)
+            if target:
+                target.update(zip(cols, values))
+            self.rowcount = int(target is not None)
+        elif sql.startswith("INSERT INTO alldata"):
+            when, *values = params
+            if self.unique and any(r["date"] == when for r in self.rows):
+                raise mysql.connector.IntegrityError("Duplicate entry")
+            self.rows.append({"date": when, **dict(zip(cols, values))})
+        else:
+            raise AssertionError(sql)
+
+    def fetchall(self):
+        return self._result
+
+
+class CopyRowsTests(SimpleTestCase):
+    D5, D6 = D(2026, 3, 5), D(2026, 3, 6)
+
+    def _copy(self, src, dst, unique=False):
+        from .alldata import copy_rows
+        s = copy_rows(_CopyCursor(dst, unique), src, ["101", "201"])
+        return s["written"], s["existing"], s["conflict"]
+
+    def test_repeat_adds_nothing(self):
+        src = [{"date": self.D5, "101": 1.0, "201": None}, {"date": self.D5, "201": 9.0},
+               {"date": self.D6, "101": 2.0}]
+        for unique in (False, True):
+            dst = []
+            self.assertEqual(self._copy(src, dst, unique), (3, 0, 0))
+            self.assertEqual(self._copy(src, dst, unique), (0, 3, 0))
+            self.assertEqual(dst, [{"date": self.D5, "101": 1.0, "201": 9.0},
+                                   {"date": self.D6, "101": 2.0}])
+
+    def test_value_goes_to_one_row_only(self):
+        dst = [{"date": self.D5}, {"date": self.D5}]
+        self._copy([{"date": self.D5, "101": 1.0}], dst)
+        self.assertEqual([r.get("101") for r in dst], [1.0, None])
+
+    def test_existing_value_is_not_overwritten(self):
+        dst = [{"date": self.D5, "101": 7.0}]
+        self.assertEqual(self._copy([{"date": self.D5, "101": 1.0}], dst), (0, 0, 1))
+        self.assertEqual(dst, [{"date": self.D5, "101": 7.0}])
+
+    def test_same_value_without_hour_is_same_measurement(self):
+        dst = [{"date": self.D5, "101": 3.299999952316284}]
+        src = [{"date": D(2026, 3, 5, 8, 30), "101": 3.3}]
+        self.assertEqual(self._copy(src, dst), (0, 1, 0))
+
+    def test_several_measurements_per_day_are_kept(self):
+        src = [{"date": D(2026, 3, 5, h), "101": 1.0} for h in (9, 15)]
+        dst = []
+        self.assertEqual(self._copy(src, dst), (2, 0, 0))
+        self.assertEqual(self._copy(src, dst), (0, 2, 0))
+        self.assertEqual(len(dst), 2)
+
+    def test_two_values_at_same_time(self):
+        src = [{"date": self.D5, "101": 1.0}, {"date": self.D5, "101": 2.0, "201": 9.0}]
+        self.assertEqual(self._copy(src, []), (3, 0, 0))
+        dst = []
+        self.assertEqual(self._copy(src, dst, unique=True), (2, 0, 1))
+        self.assertEqual(dst, [{"date": self.D5, "101": 1.0, "201": 9.0}])

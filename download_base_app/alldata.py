@@ -1,5 +1,5 @@
 """
-alldata jadvaliga fayldan (Excel / SPM) o'qilgan qiymatlarni yozish.
+alldata jadvaliga yozish: fayldan (Excel / SPM) va geoseysmoga ko'chirish.
 
 2-bo'lim (Excel) va 5-bo'lim (SPM) shu yerdagi bir xil qoidadan foydalanadi:
 bitta o'lchov ko'pi bilan bitta bo'sh katakka yoziladi va hisobotga faqat
@@ -9,6 +9,7 @@ bazaga haqiqatan yozilgan qiymatlar kiradi.
 import datetime as dt
 import math
 
+import mysql.connector
 import pandas as pd
 
 
@@ -149,5 +150,101 @@ def write_values(cursor, ssdi_id, dates, values, skip_zeros=False) -> dict:
             )
             rows.append([when, number, False])
         stats["written"] += cursor.rowcount
+
+    return stats
+
+
+def _fill_empty(cursor, when, new) -> bool:
+    """Shu vaqtdagi, kerakli kataklari bo'sh bitta qatorga yozadi."""
+    cursor.execute(
+        f"UPDATE alldata SET {', '.join(f'`{c}` = %s' for c in new)} "
+        f"WHERE date = %s AND {' AND '.join(f'`{c}` IS NULL' for c in new)} LIMIT 1",
+        (*new.values(), when),
+    )
+    return cursor.rowcount > 0
+
+
+def _write_row(cursor, when, new) -> int:
+    """{ustun: qiymat} ni bitta qatorga yozadi, yozilgan qiymatlar sonini qaytaradi."""
+    if _fill_empty(cursor, when, new):
+        return len(new)
+    try:
+        cursor.execute(
+            f"INSERT INTO alldata (date, {', '.join(f'`{c}`' for c in new)}) "
+            f"VALUES ({', '.join(['%s'] * (len(new) + 1))})",
+            (when, *new.values()),
+        )
+        return len(new)
+    except mysql.connector.IntegrityError:
+        # date ustunida UNIQUE indeks bor: shu vaqtga ikkinchi qator ochib
+        # bo'lmaydi, shuning uchun faqat bo'sh kataklar to'ldiriladi
+        return sum(_fill_empty(cursor, when, {c: v}) for c, v in new.items())
+
+
+def copy_rows(cursor, rows, ssdi_ids) -> dict:
+    """Manba alldata qatorlarini boshqa bazaning alldata jadvaliga ko'chiradi.
+
+    rows — [{"date": datetime, "<ssdi_id>": qiymat, ...}, ...]; commit
+    chaqiruvchida. Qayta ishga tushirilsa hech narsa takrorlanmaydi:
+      - manzilda shu vaqtda qiymat bo'lsa, unga tegilmaydi;
+      - manba yoki manzilda soat ko'rsatilmagan (00:00) bo'lib, shu kunda
+        xuddi shu qiymat bo'lsa, bu bitta o'lchov deb olinadi;
+      - qolganlari bitta bo'sh qatorga yoki yangi qatorga yoziladi.
+
+    Qaytaradi: written — yozilgan, existing — bir xil qiymat bor,
+    conflict — shu vaqtda boshqa qiymat bor (tegilmagan) qiymatlar soni.
+    """
+    stats = {"written": 0, "existing": 0, "conflict": 0}
+    rows = [{**r, "date": _to_datetime(r["date"])} for r in rows if r["date"]]
+    if not rows or not ssdi_ids:
+        return stats
+
+    midnight = dt.time()
+    start = dt.datetime.combine(min(r["date"] for r in rows).date(), midnight)
+    end = dt.datetime.combine(max(r["date"] for r in rows).date(), midnight) + dt.timedelta(days=1)
+    col_list = ", ".join(f"`{c}`" for c in ssdi_ids)
+    cursor.execute(
+        f"SELECT date, {col_list} FROM alldata WHERE date >= %s AND date < %s", (start, end)
+    )
+    existing = {}  # {(kun, ustun): [(vaqt, qiymat), ...]} — ko'chirishdan oldingi holat
+    date_only = False
+    for d, *values in cursor.fetchall():
+        date_only = date_only or not isinstance(d, dt.datetime)
+        d = _to_datetime(d)
+        for c, v in zip(ssdi_ids, values):
+            if v is not None:
+                existing.setdefault((d.date(), c), []).append((d, float(v)))
+
+    copied = {}  # {(vaqt, ustun): [shu safar yozilgan qiymatlar]}
+    for row in rows:
+        when = row["date"]
+        if date_only:  # manzilda ustun turi DATE — soat saqlanmaydi
+            when = dt.datetime.combine(when.date(), midnight)
+
+        new = {}
+        for c in ssdi_ids:
+            value = row.get(c)
+            if value is None or value == "":
+                continue
+            value = float(value)
+            day_values = existing.get((when.date(), c), [])
+            same_time = [v for t, v in day_values if t == when]
+            if same_time:
+                same = any(_same(v, value) for v in same_time)
+                stats["existing" if same else "conflict"] += 1
+            elif any(_same(v, value) and midnight in (t.time(), when.time())
+                     for t, v in day_values):
+                stats["existing"] += 1
+            elif any(_same(v, value) for v in copied.get((when, c), [])):
+                stats["existing"] += 1  # manbaning o'zidagi takror
+            else:
+                new[c] = value
+                copied.setdefault((when, c), []).append(value)
+        if not new:
+            continue
+
+        written = _write_row(cursor, when, new)
+        stats["written"] += written
+        stats["conflict"] += len(new) - written
 
     return stats

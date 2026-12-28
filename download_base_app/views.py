@@ -14,7 +14,7 @@ from decouple import config
 from datetime import timedelta
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
-from .alldata import fill_missing_dates, write_values
+from .alldata import copy_rows, fill_missing_dates, write_values
 from .serializers import (
     MagnitkaSyncRequestSerializer,
     ApiUploadRequestSerializer,
@@ -673,6 +673,10 @@ def save_api_data_to_db(connection, data_list):
 # ==================== Transfer flow ====================
 
 def _do_transfer_data(src_conn, dst_conn, station_code, well_code, start_date, end_date):
+    """Asosiy bazadagi qiymatlarni geoseysmoga ko'chiradi.
+
+    Qaytaradi: (hisob, xato_xabari) — hisob alldata.copy_rows natijasi.
+    """
     src_cursor = src_conn.cursor(dictionary=True)
     dst_cursor = dst_conn.cursor()
 
@@ -687,7 +691,7 @@ def _do_transfer_data(src_conn, dst_conn, station_code, well_code, start_date, e
         if not st_info:
             src_cursor.close();
             dst_cursor.close()
-            return 0, 0, "Noto'g'ri stansiya kodi"
+            return None, "Noto'g'ri stansiya kodi"
         if well_code == "all_wells":
             for w in st_info["wells"]:
                 target_wells.append(w["db_well"])
@@ -697,21 +701,7 @@ def _do_transfer_data(src_conn, dst_conn, station_code, well_code, start_date, e
     if not target_wells:
         src_cursor.close();
         dst_cursor.close()
-        return 0, 0, "Quduq topilmadi"
-
-    # 2. ✅ save_api_data_to_db kabi — DST bazadan last_date olish
-    dst_cursor.execute("SELECT MAX(date) FROM alldata")
-    last_date_row = dst_cursor.fetchone()
-    last_date = _parse_to_datetime(last_date_row[0]) if last_date_row else None
-    logger.info(f"📅 DST last_date: {last_date}")
-
-    # 3. ✅ save_api_data_to_db kabi — ssdi_cache to'liq yuklanadi
-    src_cursor.execute("SELECT skvajina, izmereniya, ssdi_id FROM all_izmereniya")
-    ssdi_cache = {}
-    for row in src_cursor.fetchall():
-        ssdi_cache[
-            (normalize_string(row["skvajina"]), normalize_string(row["izmereniya"]))
-        ] = str(row["ssdi_id"])
+        return None, "Quduq topilmadi"
 
     # 4. src bazadan sana oralig'ini parse qilish
     start_dt = _parse_to_datetime(start_date)
@@ -719,7 +709,7 @@ def _do_transfer_data(src_conn, dst_conn, station_code, well_code, start_date, e
     if not start_dt or not end_dt:
         src_cursor.close();
         dst_cursor.close()
-        return 0, 0, "Sana formati noto'g'ri (dd.mm.yyyy bo'lishi kerak)"
+        return None, "Sana formati noto'g'ri (dd.mm.yyyy bo'lishi kerak)"
 
     # 5. src bazadan tanlangan quduqlarning ssdi_id larini olish
     placeholders = ", ".join(["%s"] * len(target_wells))
@@ -737,9 +727,9 @@ def _do_transfer_data(src_conn, dst_conn, station_code, well_code, start_date, e
     if not well_ssdi_map:
         src_cursor.close();
         dst_cursor.close()
-        return 0, 0, "all_izmereniya da mos quduqlar topilmadi"
+        return None, "all_izmereniya da mos quduqlar topilmadi"
 
-    all_ssdi_ids = [sid for sids in well_ssdi_map.values() for sid in sids]
+    all_ssdi_ids = list(dict.fromkeys(sid for sids in well_ssdi_map.values() for sid in sids))
 
     # 6. src bazada mavjud ustunlarni tekshirish
     src_cursor.execute(
@@ -752,7 +742,7 @@ def _do_transfer_data(src_conn, dst_conn, station_code, well_code, start_date, e
     if not valid_ssdi:
         src_cursor.close();
         dst_cursor.close()
-        return 0, 0, "src bazada mos ustunlar topilmadi"
+        return None, "src bazada mos ustunlar topilmadi"
 
     # 7. dst bazada alldata mavjudligini tekshirish
     try:
@@ -761,7 +751,7 @@ def _do_transfer_data(src_conn, dst_conn, station_code, well_code, start_date, e
     except Exception:
         src_cursor.close();
         dst_cursor.close()
-        return 0, 0, "Yangi bazada 'alldata' jadvali mavjud emas"
+        return None, "Yangi bazada 'alldata' jadvali mavjud emas"
 
     # 8. dst bazada ustunlar yo'q bo'lsa qo'shish
     for sid in valid_ssdi:
@@ -779,8 +769,8 @@ def _do_transfer_data(src_conn, dst_conn, station_code, well_code, start_date, e
     col_list = ", ".join(f"`{sid}`" for sid in valid_ssdi)
     src_cursor.execute(
         f"SELECT date, {col_list} FROM alldata "
-        f"WHERE date BETWEEN %s AND %s ORDER BY date",
-        (start_dt, end_dt)
+        f"WHERE date >= %s AND date < %s ORDER BY date",
+        (start_dt, end_dt + dt.timedelta(days=1))  # tugash kuni to'liq kiradi
     )
     rows = src_cursor.fetchall()
     logger.info(f"📊 src dan {len(rows)} ta qator o'qildi")
@@ -788,68 +778,16 @@ def _do_transfer_data(src_conn, dst_conn, station_code, well_code, start_date, e
     if not rows:
         src_cursor.close();
         dst_cursor.close()
-        return 0, 0, "Tanlangan oraliqda ma'lumot topilmadi"
+        return None, "Tanlangan oraliqda ma'lumot topilmadi"
 
-    # 10. ✅ save_api_data_to_db kabi — INSERT logikasi
-    newly_inserted = 0
-    updated = 0
-
-    for row in rows:
-        parsed_date = _parse_to_datetime(row["date"])
-        if not parsed_date:
-            continue
-
-        values_dict = {}
-        for sid in valid_ssdi:
-            val = row.get(sid)
-            if val is not None and val != "":
-                values_dict[sid] = val
-
-        if not values_dict:
-            continue
-
-        # ✅ INSERT + ON DUPLICATE KEY UPDATE — ikkalasini birga hal qiladi
-        cols = ["date"] + list(values_dict.keys())
-        vals = [parsed_date] + list(values_dict.values())
-        col_str = ", ".join(f"`{c}`" for c in cols)
-        ph_str = ", ".join(["%s"] * len(vals))
-
-        # Mavjud qiymatni o'zgartirmaydi, faqat NULL bo'lsa yozadi
-        update_parts = [
-            f"`{sid}` = COALESCE(`{sid}`, VALUES(`{sid}`))"
-            for sid in values_dict.keys()
-        ]
-
-        sql = (
-            f"INSERT INTO alldata ({col_str}) VALUES ({ph_str}) "
-            f"ON DUPLICATE KEY UPDATE {', '.join(update_parts)}"
-        )
-
-        try:
-            dst_cursor.execute(sql, vals)
-            newly_inserted += 1
-        except Exception as e:
-            logger.error(f"❌ INSERT/UPDATE xato ({parsed_date}): {e}")
-
-        else:
-            # ✅ Mavjud sana — UPDATE (bo'sh ustunlarni to'ldirish)
-            set_parts = [f"`{sid}`=COALESCE(`{sid}`, %s)"
-                         for sid in values_dict if sid != "date"]
-            vals = [v for k, v in values_dict.items() if k != "date"]
-            vals.append(parsed_date)
-            if set_parts:
-                dst_cursor.execute(
-                    f"UPDATE alldata SET {', '.join(set_parts)} WHERE date=%s",
-                    vals
-                )
-                updated += 1
-
+    # 10. Faqat geoseysmoda yo'q qiymatlarni yozish
+    stats = copy_rows(dst_cursor, rows, valid_ssdi)
     dst_conn.commit()
     src_cursor.close()
     dst_cursor.close()
 
-    logger.info(f"✅ INSERT={newly_inserted}, UPDATE={updated}")
-    return newly_inserted, updated, None
+    logger.info(f"✅ Geoseysmoga ko'chirildi: {stats}")
+    return stats, None
 
 
 def _extract_skvajina_name_from_filename(filename: str) -> str:
@@ -1317,7 +1255,7 @@ def transfer_to_new_db(request):
                 status=400
             )
 
-        newly_inserted, updated, error = _do_transfer_data(
+        stats, error = _do_transfer_data(
             src_conn, dst_conn,
             station_code, well_code,
             start_date, end_date
@@ -1329,14 +1267,13 @@ def transfer_to_new_db(request):
         if error:
             return JsonResponse({"success": False, "message": error}, status=400)
 
-        return JsonResponse({
-            "success": True,
-            "message": (
-                f"Yangi qo'shildi: {newly_inserted} ta | "
-                f"Yangilandi: {updated} ta | "
-                f"Jami: {newly_inserted + updated} ta"
-            )
-        })
+        message = (
+            f"Geoseysmoga yozildi: {stats['written']} ta qiymat | "
+            f"Allaqachon bor: {stats['existing']} ta"
+        )
+        if stats["conflict"]:
+            message += f" | Geoseysmoda boshqa qiymat bor, tegilmadi: {stats['conflict']} ta"
+        return JsonResponse({"success": True, "message": message})
 
     except Exception as e:
         logger.error(f"❌ transfer_to_new_db xato: {e}", exc_info=True)
