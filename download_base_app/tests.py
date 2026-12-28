@@ -614,3 +614,51 @@ class CopyRowsTests(SimpleTestCase):
         dst = []
         self.assertEqual(self._copy(src, dst, unique=True), (2, 0, 1))
         self.assertEqual(dst, [{"date": self.D5, "101": 1.0, "201": 9.0}])
+
+
+class TransferWellNameTests(SimpleTestCase):
+    """Frontend api_well yuboradi — bazadagi quduq nomiga o'girilishi kerak."""
+
+    IZM = [("Xarabek", "101"), ("Tuyaqochar", "301"), ("Xavotog' 7", "401"), ("Gumbaz", "501")]
+
+    def _columns(self, station, well):
+        from . import views
+
+        class SrcCursor:
+            def __init__(self, izm):
+                self.izm = izm
+
+            def execute(self, sql, params=()):
+                if "all_izmereniya" in sql:
+                    self._result = [{"skvajina": w, "ssdi_id": i} for w, i in self.izm]
+                elif "information_schema" in sql:
+                    self._result = [{"COLUMN_NAME": i} for _, i in self.izm]
+                else:
+                    self._result = [{"date": D(2026, 3, 5), **{i: 1.0 for _, i in self.izm}}]
+
+            def fetchall(self):
+                return self._result
+
+            def close(self):
+                pass
+
+        dst = mock.MagicMock()
+        dst.cursor.return_value.fetchone.return_value = (1,)
+        src = mock.Mock()
+        src.cursor.return_value = SrcCursor(self.IZM)
+        with mock.patch.object(views, "copy_rows", return_value={}) as copy:
+            _, error = views._do_transfer_data(src, dst, station, well, "01.03.2026", "10.03.2026")
+        return copy.call_args.args[2] if copy.called else error
+
+    def test_api_name_is_mapped(self):
+        from .views import STATIONS_AND_WELLS
+        api_xarabek = STATIONS_AND_WELLS["XRB"]["wells"][0]["api_well"]
+        self.assertEqual(self._columns("XRB", api_xarabek), ["101"])
+        self.assertEqual(self._columns("DJAN", "Tuyaq-R"), ["301"])
+        self.assertEqual(self._columns("Jizzax KPS", "Xavotog' 7"), ["401"])
+
+    def test_db_name_still_works(self):
+        self.assertEqual(self._columns("DJAN", "Tuyaqochar"), ["301"])
+
+    def test_unknown_well_is_error(self):
+        self.assertEqual(self._columns("DJAN", "Yo'q quduq"), "Quduq topilmadi")

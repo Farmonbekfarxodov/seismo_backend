@@ -696,7 +696,13 @@ def _do_transfer_data(src_conn, dst_conn, station_code, well_code, start_date, e
             for w in st_info["wells"]:
                 target_wells.append(w["db_well"])
         else:
-            target_wells.append(well_code)
+            # Frontend quduqning tashqi API'dagi nomini yuboradi, bazada u
+            # boshqacha yozilgan bo'lishi mumkin ("Tuyaq-R" -> "Tuyaqochar")
+            target_wells += [
+                w["db_well"] for w in st_info["wells"]
+                if normalize_string(well_code)
+                in (normalize_string(w["api_well"]), normalize_string(w["db_well"]))
+            ]
 
     if not target_wells:
         src_cursor.close();
@@ -712,15 +718,14 @@ def _do_transfer_data(src_conn, dst_conn, station_code, well_code, start_date, e
         return None, "Sana formati noto'g'ri (dd.mm.yyyy bo'lishi kerak)"
 
     # 5. src bazadan tanlangan quduqlarning ssdi_id larini olish
-    placeholders = ", ".join(["%s"] * len(target_wells))
-    src_cursor.execute(
-        f"SELECT DISTINCT skvajina, ssdi_id FROM all_izmereniya "
-        f"WHERE skvajina IN ({placeholders})",
-        target_wells
-    )
+    # (nomlar apostrof turidan qat'i nazar solishtiriladi: ' va ʻ)
+    wanted = {normalize_string(w) for w in target_wells}
+    src_cursor.execute("SELECT DISTINCT skvajina, ssdi_id FROM all_izmereniya")
     well_ssdi_map = {}  # {db_well: [ssdi_id, ...]}
     for row in src_cursor.fetchall():
         well = row["skvajina"]
+        if normalize_string(well) not in wanted:
+            continue
         sid = str(row["ssdi_id"])
         well_ssdi_map.setdefault(well, []).append(sid)
 
