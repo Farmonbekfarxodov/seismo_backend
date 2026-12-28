@@ -84,10 +84,13 @@ class ComputeQAdvancedTests(SimpleTestCase):
         q, delta, mu = compute_q_advanced(m=0, n=0, t=0, T=0)
         self.assertEqual((q, delta, mu), (0.0, 0.0, 0.0))
 
-    def test_full_capture_guarded(self):
-        # m == n (mn=1) himoya sharti — xato bermasdan 0 qaytadi
-        q, delta, mu = compute_q_advanced(m=10, n=10, t=100, T=3650)
-        self.assertEqual(q, 0.0)
+    def test_full_capture_is_better_than_one_missed(self):
+        # m == n: m o'rniga n - 0.5 olinadi, q = 0 bo'lib qolmaydi
+        for n in range(2, 60):
+            q_all, _, _ = compute_q_advanced(m=n, n=n, t=100, T=3650)
+            q_one_missed, _, _ = compute_q_advanced(m=n - 1, n=n, t=100, T=3650)
+            self.assertGreater(q_all, q_one_missed, n)
+            self.assertGreater(q_all, 0, n)
 
 
 import numpy as np

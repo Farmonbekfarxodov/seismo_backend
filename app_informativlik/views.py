@@ -66,10 +66,15 @@ def compute_q_advanced(m, n, t, T):
     """
     1-koddagi TO'LIQ Q FORMULASI
     μ va δ tuzatish koeffitsientlari bilan
+
+    m == n da formula nolga bo'linadi. Hamma zilzilani tutgan parametr
+    q = 0 olmasligi uchun bu holda m o'rniga n - 0.5 olinadi.
     """
     if n == 0 or T == 0 or t == 0:
         return 0.0, 0.0, 0.0
 
+    if m == n:
+        m = n - 0.5
     mn = m / n
     P = t / T
 
