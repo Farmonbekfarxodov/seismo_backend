@@ -92,7 +92,7 @@ def get_parameter_data_for_period(ssdi_id, time_period_months):
             WHERE `{ssdi_id_str}` IS NOT NULL 
             AND `{ssdi_id_str}` != 0
             AND date >= '{start_date}'
-            AND date <= '{today}'
+            AND date < '{today + relativedelta(days=1)}'
             ORDER BY date ASC
         """)
 

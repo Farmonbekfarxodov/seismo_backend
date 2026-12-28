@@ -219,7 +219,8 @@ def _load_series(conn, ssdi_id, start_date, end_date, median_window):
     if start_date is not None:
         df = df[df["date"] >= start_date]
     if end_date is not None:
-        df = df[df["date"] <= end_date]
+        # Tugash kuni to'liq kiradi (o'lchov 08:30 da bo'lsa ham)
+        df = df[df["date"] < end_date + pd.Timedelta(days=1)]
     if df.empty or len(df) < 2:
         return None
 

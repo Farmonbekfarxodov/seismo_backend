@@ -5,8 +5,12 @@ Ishga tushirish:
     python manage.py test seismos_app --settings=seismo_project.settings_test
 """
 
-from django.test import SimpleTestCase
+from unittest import mock
 
+import pandas as pd
+from django.test import SimpleTestCase, TestCase
+
+from . import api_views
 from .serializers import SeriesRequestSerializer
 
 
@@ -54,3 +58,13 @@ class SeriesRequestSerializerTests(SimpleTestCase):
             data={"selected_keys": ["A | B"], "segment_years": -2}
         )
         self.assertFalse(s.is_valid())
+
+
+class SeriesEndDateTests(SimpleTestCase):
+    def test_last_day_is_included(self):
+        conn = mock.Mock()
+        conn.execute.return_value.fetchall.return_value = [
+            (pd.Timestamp(2026, 3, d, 8, 30), float(d)) for d in range(7, 13)]
+        series = api_views._load_series(
+            conn, "101", pd.Timestamp("2026-03-08"), pd.Timestamp("2026-03-10"), None)
+        self.assertEqual(series["dates"], ["2026-03-08", "2026-03-09", "2026-03-10"])
