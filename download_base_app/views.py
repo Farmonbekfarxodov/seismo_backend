@@ -9,6 +9,7 @@ import pandas as pd
 import mysql.connector
 import requests
 
+from django.db import transaction
 from django.http import JsonResponse
 from decouple import config
 from datetime import timedelta
@@ -16,6 +17,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from seismos_app.cache_version import ALLDATA, bump_version
 from .alldata import copy_rows, fill_missing_dates, write_values
+from .models import CorrectionLog
 from .serializers import (
     MagnitkaSyncRequestSerializer,
     ApiUploadRequestSerializer,
@@ -1541,7 +1543,8 @@ def _values_equal(a, b):
     return math.isclose(float(a), float(b), rel_tol=1e-6, abs_tol=1e-9)
 
 
-def update_cell_value(connection, station, well, param, when, new_value, old_value):
+def update_cell_value(connection, station, well, param, when, new_value, old_value,
+                      before_commit=None):
     """alldata dagi bitta katakni yangilaydi. (ssdi_id, eski, yangi, amal) qaytaradi.
 
     - O'sha vaqtda qiymat bor bo'lsa — UPDATE.
@@ -1549,6 +1552,7 @@ def update_cell_value(connection, station, well, param, when, new_value, old_val
       (bir vaqtda bir nechta qator bo'lsa ham qiymat takrorlanmaydi).
     - Qator umuman yo'q bo'lsa — yangi qator INSERT qilinadi.
     Bazadagi qiymat foydalanuvchi ko'rgan `old_value` dan farq qilsa, rad etiladi.
+    `before_commit(ssdi_id, eski, amal)` xato bersa, qiymat ham o'zgarmaydi.
     """
     cursor = connection.cursor()
     try:
@@ -1586,6 +1590,8 @@ def update_cell_value(connection, station, well, param, when, new_value, old_val
             )
             action = "filled"
 
+        if before_commit:
+            before_commit(ssdi_id, current, action)
         connection.commit()
         return ssdi_id, current, new_value, action
     except Exception:
@@ -1656,22 +1662,29 @@ def correct_value(request):
     if not req.is_valid():
         return JsonResponse({"success": False, "message": _first_serializer_error(req.errors)}, status=400)
     v = req.validated_data
+    when = v["datetime"].strftime("%Y-%m-%d %H:%M:%S")
+
+    def write_log(ssdi_id, old, action):
+        CorrectionLog.objects.create(
+            user_id=request.user.pk, username=request.user.get_username(),
+            station=v["station"], well=v["well"], param=v["param"],
+            ssdi_id=ssdi_id, measured_at=when,
+            old_value=old, new_value=v["new_value"], action=action,
+        )
+
     try:
         conn = get_db_connection()
         try:
-            ssdi_id, old, new, action = update_cell_value(
-                conn, v["station"], v["well"], v["param"],
-                v["datetime"], v["new_value"], v["old_value"],
-            )
+            # Tarix va qiymat birga saqlanadi: biri yozilmasa, ikkinchisi ham yozilmaydi
+            with transaction.atomic():
+                _, old, new, action = update_cell_value(
+                    conn, v["station"], v["well"], v["param"],
+                    v["datetime"], v["new_value"], v["old_value"],
+                    before_commit=write_log,
+                )
         finally:
             conn.close()
         bump_version(ALLDATA)
-        when = v["datetime"].strftime("%Y-%m-%d %H:%M:%S")
-        # Kim, qachon, nimani o'zgartirgani logda qoladi
-        logger.info(
-            f"✏️ Qiymat tuzatildi: user={request.user} | {v['station']} / {v['well']} / "
-            f"{v['param']} (ssdi {ssdi_id}) | {when} | {old} -> {new} ({action})"
-        )
         return JsonResponse({
             "success": True,
             "message": f"Saqlandi: {when} | {'bo‘sh' if old is None else old} → {new}",

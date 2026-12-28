@@ -7,8 +7,10 @@ Ishga tushirish:
 
 import json
 
-from django.test import SimpleTestCase
+from django.contrib.auth import get_user_model
+from django.test import SimpleTestCase, TestCase
 
+from .models import CorrectionLog
 from .serializers import MagnitkaSyncRequestSerializer, ApiUploadRequestSerializer
 
 
@@ -282,14 +284,17 @@ class CorrectionHelperTests(SimpleTestCase):
         self.assertEqual(rows, [{"date": D(2026, 3, 1), "101": 2.0}])
 
 
-class CorrectionEndpointTests(SimpleTestCase):
+class CorrectionEndpointTests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(username="tester", password="x")
+
     def _call(self, view, method, path, data, rows):
         from rest_framework.test import APIRequestFactory, force_authenticate
         factory = APIRequestFactory()
         request = (factory.get(path, data) if method == "get"
                    else factory.post(path, data, format="json"))
-        force_authenticate(request, user=mock.Mock(is_authenticated=True, __str__=lambda s: "tester"))
-        conn = _AlldataConn(_AlldataCursor(IZM, rows))
+        force_authenticate(request, user=self.user)
+        conn = self.conn = _AlldataConn(_AlldataCursor(IZM, rows))
         with mock.patch("download_base_app.views.get_db_connection", return_value=conn):
             response = view(request)
         return response.status_code, json.loads(response.content)
@@ -311,6 +316,24 @@ class CorrectionEndpointTests(SimpleTestCase):
         self.assertTrue(body["success"])
         self.assertEqual(rows[0]["101"], 0.5)
 
+        log = CorrectionLog.objects.get()
+        self.assertEqual(
+            (log.user, log.username, log.well, log.param, log.measured_at, log.old_value, log.new_value),
+            (self.user, "tester", "Xarabek", "He", "2026-03-01 09:00:00", 3.25, 0.5),
+        )
+        self.user.delete()
+        self.assertEqual(CorrectionLog.objects.get().username, "tester")
+
+    def test_value_is_not_saved_without_log(self):
+        from .views import correct_value
+        with mock.patch.object(CorrectionLog.objects, "create", side_effect=RuntimeError("log")):
+            status, _ = self._call(correct_value, "post", "/upload/correct/", {
+                "station": "Xarabek", "well": "Xarabek", "param": "He", "date": "2026-03-01",
+                "old_value": 3.25, "new_value": 0.5,
+            }, [{"date": D(2026, 3, 1), "101": 3.25}])
+        self.assertEqual(status, 500)
+        self.assertEqual(self.conn.commits, 0)
+
     def test_post_conflict_returns_409(self):
         from .views import correct_value
         rows = [{"date": D(2026, 3, 1), "101": 9.0}]
@@ -321,6 +344,7 @@ class CorrectionEndpointTests(SimpleTestCase):
         self.assertEqual(status, 409)
         self.assertFalse(body["success"])
         self.assertEqual(rows[0]["101"], 9.0)
+        self.assertFalse(CorrectionLog.objects.exists())
 
     def test_post_bad_value_returns_400(self):
         from .views import correct_value

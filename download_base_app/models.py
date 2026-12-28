@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import models
 
 class Station(models.Model):
@@ -61,3 +62,32 @@ class HydrogenSeismology(models.Model):
 
     def __str__(self):
         return f"{self.station_code} - {self.well_code} ({self.date})"
+
+
+class CorrectionLog(models.Model):
+    """Saytda qo'lda tuzatilgan har bir qiymat: kim, qachon, nimani o'zgartirgan."""
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True,
+        related_name='+', verbose_name="Foydalanuvchi",
+    )
+    # Foydalanuvchi o'chirilsa ham ismi tarixda qoladi
+    username = models.CharField("Login", max_length=150)
+    created_at = models.DateTimeField("Tuzatilgan vaqt", auto_now_add=True, db_index=True)
+    station = models.CharField("Stansiya", max_length=255)
+    well = models.CharField("Quduq", max_length=255)
+    param = models.CharField("Parametr", max_length=255)
+    ssdi_id = models.CharField("alldata ustuni", max_length=64)
+    # alldata.date dagi soat o'zgarmasin deb matn holida saqlanadi
+    measured_at = models.CharField("O'lchov vaqti", max_length=19)
+    old_value = models.FloatField("Eski qiymat", null=True)
+    new_value = models.FloatField("Yangi qiymat")
+    action = models.CharField("Amal", max_length=10)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+        verbose_name = "Tuzatilgan qiymat"
+        verbose_name_plural = "Tuzatilgan qiymatlar"
+
+    def __str__(self):
+        return f"{self.username}: {self.well} / {self.param} {self.old_value} -> {self.new_value}"

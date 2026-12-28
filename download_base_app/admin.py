@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import Station, Well, HydrogenSeismology
+from .models import CorrectionLog, Station, Well, HydrogenSeismology
 
 
 @admin.register(Station)
@@ -27,3 +27,24 @@ class HydrogenSeismologyAdmin(admin.ModelAdmin):
     list_filter = ("station_code", "well_code", "date")
     date_hierarchy = "date"
     ordering = ("-date",)
+
+
+@admin.register(CorrectionLog)
+class CorrectionLogAdmin(admin.ModelAdmin):
+    """Tarix faqat o'qiladi."""
+
+    list_display = (
+        "created_at", "username", "station", "well", "param",
+        "measured_at", "old_value", "new_value",
+    )
+    search_fields = ("username", "station", "well", "param")
+    list_filter = ("created_at", "station")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
