@@ -398,3 +398,133 @@ class CorrectionEndpointTests(SimpleTestCase):
             "new_value": "abc",
         }, [])
         self.assertEqual(status, 400)
+
+
+# ═══════════════════════ Fayldan yozish (2- va 5-bo'lim) ═══════════════════════
+
+import io
+
+from openpyxl import Workbook
+
+
+class _UploadCursor(_AlldataCursor):
+    """_AlldataCursor + fayl yuklash ishlatadigan so'rovlar va rowcount."""
+
+    rowcount = -1
+
+    def execute(self, sql, params=()):
+        sql_l = " ".join(sql.split())
+        before = len(self.writes)
+        if sql_l.startswith("SELECT MAX(date) FROM alldata"):
+            col = sql_l.split("`")[1] if "`" in sql_l else "date"
+            self._result = [(max((r["date"] for r in self.rows if r.get(col) is not None),
+                                 default=None),)]
+        elif sql_l.startswith("INSERT INTO alldata (date) VALUES"):
+            self.rows.append({"date": params[0]})
+        elif sql_l.startswith("SELECT ssdi_id FROM all_izmereniya WHERE skvajina=%s"):
+            self._result = [(r[3],) for r in self.izmereniya if (r[1], r[2]) == tuple(params)]
+        elif "information_schema" in sql_l:
+            self._result = [(int(params[1] in self.columns),)]
+        else:
+            super().execute(sql, params)
+        self.rowcount = len(self.writes) - before
+
+
+def _upload_file(rows, name="Gidrogeoseysmologiya-Xarabek_1.xlsx"):
+    wb = Workbook()
+    for r in [["a", "b", "c", "d"], ["T/r", "Sana", "He", "pH"], *rows]:
+        wb.active.append(r)
+    f = io.BytesIO()
+    wb.save(f)
+    f.seek(0)
+    f.name = name
+    return f
+
+
+class WriteValuesTests(SimpleTestCase):
+    def _write(self, rows, items):
+        from .alldata import write_values
+        cur = _UploadCursor(IZM, rows)
+        return write_values(cur, "101", [i[0] for i in items], [i[1] for i in items])
+
+    def _values(self, rows):
+        return [(r["date"], r["101"]) for r in rows if r.get("101") is not None]
+
+    def test_row_with_time_is_filled(self):
+        rows = [{"date": D(2026, 3, 1, 8, 30)}]
+        stats = self._write(rows, [(D(2026, 3, 1), 5.5)])
+        self.assertEqual(stats["written"], 1)
+        self.assertEqual(self._values(rows), [(D(2026, 3, 1, 8, 30), 5.5)])
+
+    def test_only_one_of_several_rows_is_filled(self):
+        rows = [{"date": D(2026, 3, 1), "201": n} for n in (1, 2, 3)]
+        self.assertEqual(self._write(rows, [(D(2026, 3, 1), 5.5)])["written"], 1)
+        self.assertEqual(len(self._values(rows)), 1)
+
+    def test_missing_row_is_inserted_and_repeat_changes_nothing(self):
+        rows = []
+        self.assertEqual(self._write(rows, [(D(2026, 3, 1), 5.5)])["written"], 1)
+        stats = self._write(rows, [(D(2026, 3, 1), 5.5)])
+        self.assertEqual((stats["written"], stats["existing"]), (0, 1))
+        self.assertEqual(rows, [{"date": D(2026, 3, 1), "101": 5.5}])
+
+    def test_changed_value_at_same_time_is_updated(self):
+        rows = [{"date": D(2026, 3, 1), "101": 1.0}]
+        self.assertEqual(self._write(rows, [(D(2026, 3, 1), 2.0)])["written"], 1)
+        self.assertEqual(rows[0]["101"], 2.0)
+
+    def test_value_at_other_hour_is_kept_and_reported(self):
+        rows = [{"date": D(2026, 3, 1, 8, 30), "101": 1.0}, {"date": D(2026, 3, 1)}]
+        stats = self._write(rows, [(D(2026, 3, 1), 2.0)])
+        self.assertEqual((stats["written"], stats["conflict"]), (0, 1))
+        self.assertEqual(self._values(rows), [(D(2026, 3, 1, 8, 30), 1.0)])
+
+    def test_two_measurements_on_one_day_are_both_kept(self):
+        rows = [{"date": D(2026, 3, 1)}]
+        stats = self._write(rows, [(D(2026, 3, 1, 9), 1.0), (D(2026, 3, 1, 15), 2.0)])
+        self.assertEqual(stats["written"], 2)
+        self.assertEqual([v for _, v in self._values(rows)], [1.0, 2.0])
+
+    def test_days_before_last_filled_are_skipped(self):
+        rows = [{"date": D(2026, 3, 1)}, {"date": D(2026, 3, 5), "101": 1.0}]
+        self.assertEqual(self._write(rows, [(D(2026, 3, 1), 9.0)])["written"], 0)
+        self.assertEqual(len(self._values(rows)), 1)
+
+    def test_invalid_counted_and_blank_ignored(self):
+        stats = self._write([], [(D(2026, 3, 1), "abc"), (None, 1.0), (D(2026, 3, 2), None)])
+        self.assertEqual((stats["written"], stats["invalid"]), (0, 2))
+
+
+class FileUploadTests(SimpleTestCase):
+    def test_new_days_open_at_midnight(self):
+        from .alldata import fill_missing_dates
+        today = _dt.datetime.combine(_dt.date.today(), _dt.time())
+        rows = [{"date": today - _dt.timedelta(days=2) + _dt.timedelta(hours=8, minutes=30)}]
+        cur = _UploadCursor(IZM, rows)
+        self.assertEqual(fill_missing_dates(cur, _AlldataConn(cur)), 2)
+        self.assertEqual([r["date"] for r in rows[1:]], [today - _dt.timedelta(days=1), today])
+
+    def test_excel_reports_only_what_was_written(self):
+        from .views import _excel_result_message, save_excel_files_to_db
+        rows = [{"date": D(2026, 12, 20, 8, 30), "101": 1.0}]
+        files = [
+            _upload_file([[1, "25.12.2026", 5.5, None], [2, "26.12.2026", 0, 7.1]]),
+            _upload_file([[1, "25.12.2026", 5.5, None]], "Gidrogeoseysmologiya-Yoq_1.xlsx"),
+        ]
+        totals = save_excel_files_to_db(_AlldataConn(_UploadCursor(IZM, rows)), files)
+        self.assertEqual(totals, {"written": 2, "existing": 0, "conflict": 0, "invalid": 0,
+                                  "zeros": 1, "not_found": ["Yoq / He"]})
+        self.assertEqual([(r["date"], r["101"]) for r in rows if r.get("101")],
+                         [(D(2026, 12, 20, 8, 30), 1.0), (D(2026, 12, 25), 5.5)])
+        message = _excel_result_message(totals)
+        self.assertIn("2 ta qiymat bazaga yozildi", message)
+        self.assertIn("Yoq / He", message)
+
+    def test_spm_keeps_zero_and_reports_written(self):
+        from .spm_upload import process_spm_file
+        rows = [{"date": D(2026, 12, 25, 8, 30)}]
+        cur = _UploadCursor(IZM, rows)
+        f = _upload_file([[1, "25.12.2026", 5.5, None], [2, "26.12.2026", 0, None]])
+        report = process_spm_file(f, f.name, cur, _AlldataConn(cur), "db")
+        self.assertEqual([(p["name"], p["updated"]) for p in report["params"]], [("He", 2)])
+        self.assertEqual([r["101"] for r in rows], [5.5, 0.0])

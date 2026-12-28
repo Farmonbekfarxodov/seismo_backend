@@ -14,6 +14,7 @@ from decouple import config
 from datetime import timedelta
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
+from .alldata import fill_missing_dates, write_values
 from .serializers import (
     MagnitkaSyncRequestSerializer,
     ApiUploadRequestSerializer,
@@ -857,28 +858,22 @@ def _extract_skvajina_name_from_filename(filename: str) -> str:
 
 
 def save_excel_files_to_db(connection, uploaded_files):
-    """Excel fayllarni o'qib asosiy bazaga UPDATE qilish"""
+    """Excel fayllarni o'qib asosiy bazaga yozadi.
+
+    Qaytaradi: {"written", "existing", "conflict", "invalid", "zeros", "not_found"} —
+    hisoblagichlar va all_izmereniya'da topilmagan "quduq / parametr"lar.
+    """
     cursor = connection.cursor()
+    fill_missing_dates(cursor, connection)
 
-    cursor.execute("SELECT MAX(date) FROM alldata")
-    last_date_row = cursor.fetchone()
-    last_date = last_date_row[0] if last_date_row and last_date_row[0] else None
-
-    if last_date:
-        curr = _parse_to_datetime(last_date) + dt.timedelta(days=1)
-        while curr.date() <= dt.datetime.now().date():
-            cursor.execute("INSERT INTO alldata (date) VALUES (%s)", (curr,))
-            curr += dt.timedelta(days=1)
-        connection.commit()
-
-    updated_cells = 0
+    totals = {"written": 0, "existing": 0, "conflict": 0, "invalid": 0,
+              "zeros": 0, "not_found": []}
 
     for f in uploaded_files:
         filename = getattr(f, "name", "uploaded.xlsx")
         skvajina_name = _extract_skvajina_name_from_filename(filename)
 
         df = pd.read_excel(f)
-        df = df.fillna(0)
 
         name = df.iloc[0].to_list()[2:]
         name.insert(0, "T/r")
@@ -889,14 +884,12 @@ def save_excel_files_to_db(connection, uploaded_files):
         df = df.set_index("T/r")
         df["Sana"] = pd.to_datetime(df["Sana"], format="%d.%m.%Y", errors="coerce")
 
-        drop_cols = [
-            col for col in df.columns
-            if col != "Sana" and df[col].eq(0).all()
-        ]
-        df = df.drop(columns=drop_cols)
-
         for col in df.columns:
-            if col == "Sana":
+            if col == "Sana" or pd.isna(col):
+                continue
+
+            # Bu bo'limda 0 "ma'lumot yo'q" deb olinadi va yozilmaydi
+            if (df[col].isna() | df[col].eq(0)).all():
                 continue
 
             cursor.execute(
@@ -906,51 +899,42 @@ def save_excel_files_to_db(connection, uploaded_files):
             row = cursor.fetchone()
             if not row:
                 logger.warning(f"⚠️ all_izmereniya da topilmadi: {skvajina_name} / {col}")
+                totals["not_found"].append(f"{skvajina_name} / {col}")
                 continue
 
             ssdi_id = str(row[0])
-            col_name_sql = f"`{ssdi_id}`"
 
             cursor.execute(
                 "SELECT COUNT(*) FROM information_schema.columns "
                 "WHERE table_schema=%s AND table_name='alldata' AND column_name=%s",
                 (DB_NAME, ssdi_id),
             )
-            exists = cursor.fetchone()[0] > 0
-            if not exists:
-                cursor.execute(f"ALTER TABLE alldata ADD COLUMN {col_name_sql} FLOAT;")
+            if cursor.fetchone()[0] == 0:
+                cursor.execute(f"ALTER TABLE alldata ADD COLUMN `{ssdi_id}` FLOAT;")
                 connection.commit()
 
-            cursor.execute(
-                f"SELECT date FROM alldata WHERE {col_name_sql} IS NOT NULL ORDER BY date DESC LIMIT 1"
-            )
-            last_filled = cursor.fetchone()
-            last_filled_date = last_filled[0] if last_filled else None
-
-            if last_filled_date:
-                last_filled_date = pd.to_datetime(last_filled_date)
-                df1 = df.loc[:, ["Sana", col]]
-                df1 = df1[df1["Sana"] >= last_filled_date]
-            else:
-                df1 = df.loc[:, ["Sana", col]]
-
-            df1 = df1[df1[col] != 0].sort_values(by="Sana", ascending=True)
-
-            for _, r in df1.iterrows():
-                d = r["Sana"]
-                v = r[col]
-                if pd.isna(d) or v == 0:
-                    continue
-                cursor.execute(
-                    f"UPDATE alldata SET {col_name_sql}=%s WHERE date=%s",
-                    (float(v), d.to_pydatetime()),
-                )
-                updated_cells += 1
-
+            stats = write_values(cursor, ssdi_id, df["Sana"], df[col], skip_zeros=True)
             connection.commit()
+            for key, count in stats.items():
+                totals[key] += count
 
     cursor.close()
-    return updated_cells
+    return totals
+
+
+def _excel_result_message(totals):
+    parts = [f"Excel orqali {totals['written']} ta qiymat bazaga yozildi."]
+    if totals["existing"]:
+        parts.append(f"Bazada allaqachon bor: {totals['existing']} ta.")
+    if totals["conflict"]:
+        parts.append(f"Shu kunda boshqa qiymat bor, tegilmadi: {totals['conflict']} ta.")
+    if totals["zeros"]:
+        parts.append(f"0 bo'lgani uchun yozilmadi: {totals['zeros']} ta.")
+    if totals["invalid"]:
+        parts.append(f"Sana yoki son noto'g'ri: {totals['invalid']} ta.")
+    if totals["not_found"]:
+        parts.append(f"Bazada topilmadi: {', '.join(totals['not_found'])}.")
+    return " ".join(parts)
 
 
 # ============================================================
@@ -1288,10 +1272,10 @@ def upload_excel(request):
             return JsonResponse({"success": False, "message": "Excel fayl yuborilmadi."}, status=400)
 
         conn = get_db_connection()
-        updated_cells = save_excel_files_to_db(conn, file)
+        totals = save_excel_files_to_db(conn, file)
         conn.close()
 
-        return JsonResponse({"success": True, "message": f"Excel orqali {updated_cells} ta qiymat yangilandi."})
+        return JsonResponse({"success": True, "message": _excel_result_message(totals)})
 
     except Exception as e:
         logger.error(f"❌ upload_excel xato: {e}", exc_info=True)
@@ -1362,7 +1346,7 @@ def transfer_to_new_db(request):
 # Desktop SPM_fayldan_serverga_yuklash.py skriptining web versiyasi.
 # Yozish manzili: geoseysmo bazasi (NEW_DB_*) — 3-bo'lim bilan bir xil.
 
-from .spm_upload import process_spm_file, fill_missing_dates, extract_skvajina_name
+from .spm_upload import process_spm_file, extract_skvajina_name
 from .serializers import SpmFolderRequestSerializer
 
 
@@ -1380,6 +1364,7 @@ def _spm_process_files(file_items):
             try:
                 results.append(process_spm_file(file_obj, filename, cursor, conn, NEW_DB_NAME))
             except Exception as e:
+                conn.rollback()
                 logger.error(f"SPM fayl xatosi {filename}: {e}", exc_info=True)
                 results.append({
                     "file": filename, "skvajina": extract_skvajina_name(filename),
