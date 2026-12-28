@@ -26,6 +26,11 @@ DEFAULT_ELEMENTS_GROUPS = {
 }
 
 
+# Oralig'i shundan uzun bo'lgan o'lchovlar bitta uzluksiz anomaliya deb
+# olinmaydi (Informativlikdagi MAX_GAP_DAYS bilan bir xil)
+MAX_GAP_DAYS = 10
+
+
 def get_all_parameters():
     all_params = []
     for group_name, params_list in DEFAULT_ELEMENTS_GROUPS.items():
@@ -40,6 +45,15 @@ def get_db_config():
         'psw': env_config('DB_PASSWORD'),
         'ip': env_config('DB_HOST', default='localhost')
     }
+
+
+def daily_median(df):
+    """Bir kundagi bir nechta o'lchovni bitta kunlik medianaga keltiradi."""
+    df = df.dropna(subset=['date', 'value'])
+    return (
+        df.groupby(df['date'].dt.normalize())['value'].median()
+        .rename_axis('date').reset_index()
+    )
 
 
 def get_parameter_data_for_period(ssdi_id, time_period_months):
@@ -99,7 +113,8 @@ def get_parameter_data_for_period(ssdi_id, time_period_months):
 
         df = pd.DataFrame(data, columns=['date', 'value'])
         df['date'] = pd.to_datetime(df['date'], errors='coerce')
-        df = df.sort_values('date')
+        df['value'] = pd.to_numeric(df['value'], errors='coerce')
+        df = daily_median(df)
 
         cache.set(cache_key, df, 3600)
         return df
@@ -113,11 +128,10 @@ def detect_anomalies_in_data(df, sigma=2.0, min_duration_days=1):
     """
     ✅ KETMA-KET ANOMAL QIYMATLARNI ANIQLASH
 
-    min_duration_days - Bu aslida MINIMAL KETMA-KET ANOMAL QIYMATLAR SONI
-    (calendar days emas, balki dataframe-dagi ketma-ket anomal qiymatlar)
-
-    Misol: Agar min_duration_days=3 bo'lsa, kamida 3 ta ketma-ket anomal
-    qiymat topilishi kerak.
+    min_duration_days - ketma-ket anomal O'LCHOV KUNLARI sonining eng kami
+    (df da har kunga bitta qiymat, daily_median ga qarang). O'lchov har kuni
+    bo'lmasligi mumkin, shuning uchun MAX_GAP_DAYS gacha oraliq ketma-ketlikni
+    uzmaydi, undan uzuni uzadi.
     """
     if df.empty:
         return []
@@ -147,6 +161,10 @@ def detect_anomalies_in_data(df, sigma=2.0, min_duration_days=1):
         anomalies = []
         current_anomaly = None
 
+        def close(anomaly):
+            if anomaly is not None and anomaly['count'] >= min_duration_days:
+                anomalies.append(anomaly)
+
         for idx, row in df.iterrows():
             value = row['value']
             date = row['date']
@@ -156,6 +174,11 @@ def detect_anomalies_in_data(df, sigma=2.0, min_duration_days=1):
                 continue
 
             is_anomaly = (value > upper_bound) or (value < lower_bound)
+
+            if current_anomaly is not None and \
+                    (date - current_anomaly['end_date']).days > MAX_GAP_DAYS:
+                close(current_anomaly)
+                current_anomaly = None
 
             if is_anomaly:
                 # ✅ Anomaliya qiymati topildi
@@ -173,40 +196,10 @@ def detect_anomalies_in_data(df, sigma=2.0, min_duration_days=1):
                     current_anomaly['dates'].append(date)
                     current_anomaly['count'] += 1  # ✅ +1
             else:
-                # ✅ Anomaliya tugadi
-                if current_anomaly is not None:
-                    anomaly_count = current_anomaly['count']  # ✅ QIYMATLAR SONI
+                close(current_anomaly)
+                current_anomaly = None
 
-                    # ✅ Xavfsiz date formatlash
-                    start_str = current_anomaly['start_date'].strftime('%Y-%m-%d') if pd.notna(current_anomaly['start_date']) else 'N/A'
-                    end_str = current_anomaly['end_date'].strftime('%Y-%m-%d') if pd.notna(current_anomaly['end_date']) else 'N/A'
-
-                    logger.info(f"Anomaliya: {start_str} ~ {end_str} = {anomaly_count} ta qiymat")
-
-                    # ✅ QIYMATLAR SONIGA QA'RA TEKSHIRISH
-                    if anomaly_count >= min_duration_days:
-                        anomalies.append(current_anomaly)
-                        logger.info(f"✅ Saqlandi: {anomaly_count} ta >= {min_duration_days} ta")
-                    else:
-                        logger.info(f"❌ Qisqa: {anomaly_count} ta < {min_duration_days} ta")
-
-                    current_anomaly = None
-
-        # ✅ Oxirgi anomaliya
-        if current_anomaly is not None:
-            anomaly_count = current_anomaly['count']
-
-            # ✅ Xavfsiz date formatlash
-            start_str = current_anomaly['start_date'].strftime('%Y-%m-%d') if pd.notna(current_anomaly['start_date']) else 'N/A'
-            end_str = current_anomaly['end_date'].strftime('%Y-%m-%d') if pd.notna(current_anomaly['end_date']) else 'N/A'
-
-            logger.info(f"Oxirgi anomaliya: {start_str} ~ {end_str} = {anomaly_count} ta qiymat")
-
-            if anomaly_count >= min_duration_days:
-                anomalies.append(current_anomaly)
-                logger.info(f"✅ Saqlandi: {anomaly_count} ta >= {min_duration_days} ta")
-            else:
-                logger.info(f"❌ Qisqa: {anomaly_count} ta < {min_duration_days} ta")
+        close(current_anomaly)
 
         logger.info(f"Jami anomaliyalar: {len(anomalies)}")
         logger.info(f"======================\n")

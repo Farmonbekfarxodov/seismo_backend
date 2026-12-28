@@ -36,6 +36,7 @@ from seismos_app.views import (
     destenc_vectorized,
 )
 from .views import (
+    MAX_GAP_DAYS,
     get_all_parameters,
     get_parameter_data_for_period,
     detect_anomalies_in_data,
@@ -83,7 +84,12 @@ def _anomaly_segments(dates, values, upper_bound, lower_bound, filter_start_date
 
         is_anom = (y_curr > upper_bound) or (y_curr < lower_bound)
 
-        if i == 0:
+        long_gap = i > 0 and (x_curr - dates[i - 1]).days > MAX_GAP_DAYS
+        if long_gap and prev_anom:
+            close_segment()
+            cur_x, cur_y = [], []
+
+        if i == 0 or long_gap:
             if is_anom:
                 cur_x.append(x_curr)
                 cur_y.append(y_curr)
@@ -201,7 +207,7 @@ def api_analyze(request):
       "wells":            ["Stansiya | Skvajina", ...],  (majburiy)
       "parameters":       ["He", ...],                   (majburiy)
       "time_period":      6,       (oy — TIME_PERIOD_CHOICES dan)
-      "anomaly_duration": 3,       (minimal ketma-ket anomal qiymatlar soni)
+      "anomaly_duration": 3,       (minimal ketma-ket anomal o'lchov kunlari soni)
       "recent_days":      7,       (oxirgi necha kunlik anomaliyalar)
       "sigma":            2.0,
       "magnitude":        4.0      (ixtiyoriy — berilsa zilzilalar ham qaytadi)
@@ -308,7 +314,7 @@ def api_analyze(request):
             well_lat = coords[0] if coords else None
             well_lon = coords[1] if coords else None
             well_eqs, eq_axis_max = _well_earthquakes(
-                eq_df, well_lat, well_lon, date_min, date_max
+                eq_df, well_lat, well_lon, date_min, date_max + pd.Timedelta(days=1)
             )
 
             padding = pd.Timedelta(days=X_PADDING_DAYS)

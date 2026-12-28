@@ -8,7 +8,8 @@ Ishga tushirish:
 import pandas as pd
 from django.test import SimpleTestCase
 
-from .views import detect_anomalies_in_data
+from .api_views import _anomaly_segments
+from .views import daily_median, detect_anomalies_in_data
 
 
 def make_df(values, start="2026-01-01"):
@@ -86,3 +87,29 @@ class DetectAnomaliesTests(SimpleTestCase):
         df = make_df(values)
         anomalies = detect_anomalies_in_data(df, sigma=2.0, min_duration_days=1)
         self.assertEqual(anomalies, [])
+
+    def _runs(self, tail):
+        base = make_df([10.0 + (i % 3) * 0.1 for i in range(40)])
+        df = pd.concat([base, pd.DataFrame(
+            {"date": pd.to_datetime([d for d, _ in tail]), "value": [v for _, v in tail]})])
+        return [(a["start_date"].strftime("%m-%d"), a["end_date"].strftime("%m-%d"), a["count"])
+                for a in detect_anomalies_in_data(df, sigma=2.0, min_duration_days=3)]
+
+    def test_long_gap_breaks_run(self):
+        self.assertEqual(self._runs([("2026-03-10", 50), ("2026-05-10", 50), ("2026-07-10", 50)]), [])
+
+    def test_weekly_measurements_are_still_one_run(self):
+        self.assertEqual(self._runs([("2026-03-10", 50), ("2026-03-17", 50), ("2026-03-24", 50)]),
+                         [("03-10", "03-24", 3)])
+
+    def test_several_measurements_of_one_day_are_one_day(self):
+        df = daily_median(pd.DataFrame({
+            "date": pd.to_datetime(["2026-03-10 08:00", "2026-03-10 12:00", "2026-03-10 20:00", "2026-03-11 00:00"]),
+            "value": [1.0, 5.0, 2.0, 3.0]}))
+        self.assertEqual([(d.strftime("%m-%d %H"), v) for d, v in zip(df["date"], df["value"])],
+                         [("03-10 00", 2.0), ("03-11 00", 3.0)])
+
+    def test_chart_segments_break_at_long_gap(self):
+        dates = list(pd.to_datetime(["2026-01-01", "2026-01-02", "2026-04-01", "2026-04-02"]))
+        segments = _anomaly_segments(dates, [50, 51, 52, 53], 20, 0, pd.Timestamp("2025-01-01"))
+        self.assertEqual([len(s["dates"]) for s in segments], [2, 2])
