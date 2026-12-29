@@ -567,9 +567,9 @@ def save_api_data_to_db(connection, data_list):
 
     Borligi har bir sana va parametr bo'yicha alohida tekshiriladi, shuning
     uchun kech kelgan parametr ham qo'shiladi, qayta yuklash esa xavfsiz.
-    Qaytaradi: {"written", "existing", "conflict", "invalid"}.
+    Qaytaradi: {"written", "existing", "conflict", "invalid", "zeros"}.
     """
-    stats = {"written": 0, "existing": 0, "conflict": 0, "invalid": 0}
+    stats = {"written": 0, "existing": 0, "conflict": 0, "invalid": 0, "zeros": 0}
     if not data_list:
         return stats
 
@@ -844,7 +844,7 @@ def save_excel_files_to_db(connection, uploaded_files):
                 cursor.execute(f"ALTER TABLE alldata ADD COLUMN `{ssdi_id}` FLOAT;")
                 connection.commit()
 
-            stats = write_values(cursor, ssdi_id, df["Sana"], df[col], skip_zeros=True)
+            stats = write_values(cursor, ssdi_id, df["Sana"], df[col])
             connection.commit()
             for key, count in stats.items():
                 totals[key] += count
@@ -1210,6 +1210,8 @@ def upload_api(request):
             message += f" Bazada allaqachon bor: {stats['existing']} ta."
         if stats["conflict"]:
             message += f" Bazada boshqa qiymat bor, tegilmadi: {stats['conflict']} ta."
+        if stats["zeros"]:
+            message += f" 0 bo'lgani uchun yozilmadi: {stats['zeros']} ta."
         if stats["invalid"]:
             message += f" Yozib bo'lmadi: {stats['invalid']} ta."
         return JsonResponse({"success": True, "message": message})
@@ -1296,6 +1298,8 @@ def transfer_to_new_db(request):
         )
         if stats["conflict"]:
             message += f" | Geoseysmoda boshqa qiymat bor, tegilmadi: {stats['conflict']} ta"
+        if stats["zeros"]:
+            message += f" | 0 bo'lgani uchun yozilmadi: {stats['zeros']} ta"
         return JsonResponse({"success": True, "message": message})
 
     except Exception as e:

@@ -1,25 +1,19 @@
 """
 SPM_fayldan_serverga_yuklash.py desktop skriptining server (web) versiyasi.
 
-Desktop skriptdagi mantiq asosan saqlangan, BITTA MUHIM TUZATISH bilan:
-eski versiya bo'sh katakchalarni 0 bilan to'ldirib, keyin har doim 0
-qiymatlarni "ma'lumot yo'q" deb tashlab yuborardi — natijada haqiqiy 0
-o'lchovlar (masalan, suv sathi yoki CO2 uchun chinakam nol natija) ham
-bazaga yozilmay qolardi. Endi bo'sh katak (NaN) bilan haqiqiy 0 qiymat
-aniq ajratiladi: faqat chindan ham bo'sh kataklar o'tkazib yuboriladi,
-0 qiymat esa oddiy o'lchov sifatida saqlanadi.
+Bo'sh katak ham, 0 ham "ma'lumot yo'q" deb olinadi va bazaga yozilmaydi
+(Excel yuklash va hisob-kitob sahifalaridagi bilan bir xil qoida). Nechta 0
+yozilmagani hisobotda ko'rsatiladi.
 
   1. `alldata` jadvalida yetishmayotgan sanalar bugungacha to'ldiriladi
   2. Fayl nomidan skvajina nomi ajratiladi:
      "Gidrogeoseysmologiya-" prefiksi olib tashlanadi, oxirgi _timestamp
      kesiladi, '_' -> bo'sh joy, "'" -> "ʻ"
-  3. Excel o'qiladi, birinchi qator ustun nomlari sifatida olinadi;
-     bo'sh kataklar NaN holicha qoladi (0 bilan to'ldirilmaydi)
-  4. Butunlay bo'sh (birorta ham o'lchov kiritilmagan) ustunlar tashlanadi
+  3. Excel o'qiladi, birinchi qator ustun nomlari sifatida olinadi
+  4. Birorta ham o'lchovi yo'q (faqat bo'sh yoki 0) ustunlar tashlanadi
   5. Har parametr uchun `all_izmereniya`dan ssdi_id topiladi; `alldata`da
      bunday ustun bo'lmasa ALTER TABLE bilan qo'shiladi; ustunning oxirgi
-     to'ldirilgan sanasidan keyingi, HAQIQATDA bo'sh bo'lmagan (0 ni ham
-     o'z ichiga olgan) qiymatlar yoziladi (alldata.write_values)
+     to'ldirilgan sanasidan keyingi qiymatlar yoziladi (alldata.write_values)
   6. all_izmereniya'da topilmagan skvajina+parametr — ogohlantirish bilan
      o'tkazib yuboriladi
 
@@ -59,12 +53,6 @@ def process_spm_file(file_obj, filename: str, cursor, conn, db_name: str) -> dic
 
     df = pd.read_excel(file_obj)
 
-    # MUHIM: bo'sh katakchalar 0 bilan TO'LDIRILMAYDI — aks holda "o'lchov
-    # olinmagan" (bo'sh) bilan "o'lchov 0 chiqqan" (haqiqiy nol qiymat) farqi
-    # yo'qoladi va pastdagi filtrlar haqiqiy 0 qiymatlarni ham tashlab
-    # yuboradi. Bo'sh kataklar pandas'da NaN bo'lib qoladi, keyinroq
-    # `notna()`/`isna()` bilan ajratiladi.
-
     # Birinchi qator — ustun nomlari (desktop skript bilan bir xil tartib)
     name = df.iloc[0].to_list()[2:]
     name.insert(0, "T/r")
@@ -74,9 +62,9 @@ def process_spm_file(file_obj, filename: str, cursor, conn, db_name: str) -> dic
     df = df.set_index("T/r")
     df["Sana"] = pd.to_datetime(df["Sana"], format="%d.%m.%Y", errors="coerce")
 
-    # Butunlay bo'sh (birorta ham o'lchov kiritilmagan) ustunlarni tashlash —
-    # haqiqiy 0 qiymatlar bilan to'la ustun endi tashlanmaydi
-    columns_to_drop = [c for c in df.columns if c != "Sana" and df[c].isna().all()]
+    columns_to_drop = [
+        c for c in df.columns if c != "Sana" and (df[c].isna() | df[c].eq(0)).all()
+    ]
     df = df.drop(columns=columns_to_drop)
 
     for column in df.columns:
@@ -122,6 +110,10 @@ def process_spm_file(file_obj, filename: str, cursor, conn, db_name: str) -> dic
             report["warnings"].append(
                 f"{column}: {stats['conflict']} ta qiymat yozilmadi "
                 "(shu kunda boshqa soatda boshqa qiymat bor)"
+            )
+        if stats["zeros"]:
+            report["warnings"].append(
+                f"{column}: {stats['zeros']} ta qiymat 0 bo'lgani uchun yozilmadi"
             )
         if stats["invalid"]:
             report["warnings"].append(

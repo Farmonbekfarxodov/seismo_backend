@@ -170,7 +170,8 @@ def api_analyze(request):
 
                 try:
                     data = conn.execute(
-                        text(f"SELECT date, `{ssdi_id}` FROM alldata WHERE `{ssdi_id}` IS NOT NULL")
+                        # 0 "ma'lumot yo'q" degani (NULL ham bu shartdan o'tmaydi)
+                        text(f"SELECT date, `{ssdi_id}` FROM alldata WHERE `{ssdi_id}` != 0")
                     ).fetchall()
                 except Exception as e:
                     logger.error(f"Query xatosi {key} - {param}: {e}")

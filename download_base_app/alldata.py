@@ -4,6 +4,9 @@ alldata jadvaliga yozish: fayldan (Excel / SPM) va geoseysmoga ko'chirish.
 2-bo'lim (Excel) va 5-bo'lim (SPM) shu yerdagi bir xil qoidadan foydalanadi:
 bitta o'lchov ko'pi bilan bitta bo'sh katakka yoziladi va hisobotga faqat
 bazaga haqiqatan yozilgan qiymatlar kiradi.
+
+0 hamma joyda "ma'lumot yo'q" degani: u bazaga yozilmaydi va zeros da
+sanaladi, hisob-kitob sahifalari ham bazadagi 0 ni o'tkazib yuboradi.
 """
 
 import datetime as dt
@@ -48,7 +51,7 @@ def _same(a, b):
     return math.isclose(float(a), b, rel_tol=1e-6, abs_tol=1e-9)
 
 
-def write_values(cursor, ssdi_id, dates, values, skip_zeros=False) -> dict:
+def write_values(cursor, ssdi_id, dates, values) -> dict:
     """Bitta parametr ustuniga qiymatlarni yozadi (commit chaqiruvchida).
 
     Ustunning oxirgi to'ldirilgan kunidan oldingi qiymatlar o'tkaziladi.
@@ -62,8 +65,7 @@ def write_values(cursor, ssdi_id, dates, values, skip_zeros=False) -> dict:
     Qaytaradi: written — haqiqatan yozilgan, existing — bazada xuddi shu qiymat
     bor, conflict — shu kunda boshqa soatda boshqa qiymat bor (tegilmagan),
     invalid — sanasi yoki qiymati o'qilmagan qiymatlar soni. Bo'sh kataklar
-    hisobga kirmaydi. skip_zeros=True bo'lsa 0 "ma'lumot yo'q" deb olinadi va
-    zeros da sanaladi.
+    hisobga kirmaydi. zeros — 0 bo'lgani uchun yozilmagan qiymatlar.
     """
     stats = {"written": 0, "existing": 0, "conflict": 0, "invalid": 0, "zeros": 0}
     col = f"`{ssdi_id}`"
@@ -86,10 +88,9 @@ def write_values(cursor, ssdi_id, dates, values, skip_zeros=False) -> dict:
     if last_filled:
         last_day = _to_datetime(last_filled).date()
         items = [i for i in items if i[0].date() >= last_day]
-    if skip_zeros:
-        nonzero = [i for i in items if i[1] != 0]
-        stats["zeros"] = len(items) - len(nonzero)
-        items = nonzero
+    nonzero = [i for i in items if i[1] != 0]
+    stats["zeros"] = len(items) - len(nonzero)
+    items = nonzero
     if not items:
         return stats
     items.sort(key=lambda i: i[0])
@@ -195,9 +196,10 @@ def copy_rows(cursor, rows, ssdi_ids, day_only=False) -> dict:
     istalgan soatda qiymat bo'lsa, unga tegilmaydi va yangisi qo'shilmaydi.
 
     Qaytaradi: written — yozilgan, existing — bir xil qiymat bor,
-    conflict — shu vaqtda boshqa qiymat bor (tegilmagan) qiymatlar soni.
+    conflict — shu vaqtda boshqa qiymat bor (tegilmagan), zeros — 0 bo'lgani
+    uchun yozilmagan qiymatlar soni.
     """
-    stats = {"written": 0, "existing": 0, "conflict": 0}
+    stats = {"written": 0, "existing": 0, "conflict": 0, "zeros": 0}
     rows = [{**r, "date": _to_datetime(r["date"])} for r in rows if r["date"]]
     if not rows or not ssdi_ids:
         return stats
@@ -230,6 +232,9 @@ def copy_rows(cursor, rows, ssdi_ids, day_only=False) -> dict:
             if value is None or value == "":
                 continue
             value = float(value)
+            if value == 0:
+                stats["zeros"] += 1
+                continue
             day_values = existing.get((when.date(), c), [])
             same_time = [v for t, v in day_values if day_only or t == when]
             if same_time:

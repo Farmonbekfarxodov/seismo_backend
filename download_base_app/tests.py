@@ -475,14 +475,15 @@ class FileUploadTests(SimpleTestCase):
         self.assertIn("2 ta qiymat bazaga yozildi", message)
         self.assertIn("Yoq / He", message)
 
-    def test_spm_keeps_zero_and_reports_written(self):
+    def test_spm_skips_zero_and_reports_it(self):
         from .spm_upload import process_spm_file
         rows = [{"date": D(2026, 12, 25, 8, 30)}]
         cur = _UploadCursor(IZM, rows)
         f = _upload_file([[1, "25.12.2026", 5.5, None], [2, "26.12.2026", 0, None]])
         report = process_spm_file(f, f.name, cur, _AlldataConn(cur), "db")
-        self.assertEqual([(p["name"], p["updated"]) for p in report["params"]], [("He", 2)])
-        self.assertEqual([r["101"] for r in rows], [5.5, 0.0])
+        self.assertEqual([(p["name"], p["updated"]) for p in report["params"]], [("He", 1)])
+        self.assertEqual(rows, [{"date": D(2026, 12, 25, 8, 30), "101": 5.5}])
+        self.assertIn("He: 1 ta qiymat 0 bo'lgani uchun yozilmadi", report["warnings"])
 
 
 # ═══════════════════════ Geoseysmoga ko'chirish (3-bo'lim) ═══════════════════════
@@ -562,6 +563,11 @@ class CopyRowsTests(SimpleTestCase):
         self.assertEqual(self._copy(src, dst), (2, 0, 0))
         self.assertEqual(self._copy(src, dst), (0, 2, 0))
         self.assertEqual(len(dst), 2)
+
+    def test_zero_is_not_copied(self):
+        dst = []
+        self.assertEqual(self._copy([{"date": self.D5, "101": 0.0, "201": 9.0}], dst), (1, 0, 0))
+        self.assertEqual(dst, [{"date": self.D5, "201": 9.0}])
 
     def test_two_values_at_same_time(self):
         src = [{"date": self.D5, "101": 1.0}, {"date": self.D5, "101": 2.0, "201": 9.0}]
