@@ -13,9 +13,12 @@ class StationAdmin(admin.ModelAdmin):
 @admin.register(Measurement)
 class MeasurementAdmin(admin.ModelAdmin):
     list_display   = ("station", "measured_at", "value")
-    list_filter    = ("station",)
+    list_filter    = ("station", "measured_at")
     search_fields  = ("station__name",)
-    date_hierarchy = "measured_at"
+    # date_hierarchy ishlatilmaydi: MySQL'da vaqt zonalari jadvali to'ldirilmagan bo'lsa,
+    # DateTimeField uchun u xato beradi
+    # Millionlab qatorni har safar ikki marta sanamaslik uchun
+    show_full_result_count = False
     ordering       = ("-measured_at",)
     raw_id_fields  = ("station",)
 

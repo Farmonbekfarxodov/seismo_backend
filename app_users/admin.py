@@ -12,7 +12,8 @@ class LoginHistoryAdmin(admin.ModelAdmin):
     list_filter = ('success', 'login_time', 'user')
     search_fields = ('user__username', 'user__email', 'ip_address')
     readonly_fields = ('user', 'login_time', 'ip_address', 'user_agent', 'success')
-    date_hierarchy = 'login_time'
+    # date_hierarchy ishlatilmaydi: MySQL'da vaqt zonalari jadvali to'ldirilmagan bo'lsa,
+    # DateTimeField uchun u xato beradi
 
     def formatted_user_agent(self, obj):
         """User agent qisqartirilgan ko'rinishda"""

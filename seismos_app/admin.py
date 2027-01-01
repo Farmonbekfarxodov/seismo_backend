@@ -1,3 +1,5 @@
+import base64
+
 from django.contrib import admin
 from .models import Skvajina, AllIzmereniya,Malumot
 from django.utils.html import format_html
@@ -21,18 +23,15 @@ class AllIzmereniyaAdmin(admin.ModelAdmin):
 @admin.register(Malumot)
 class MalumotAdmin(admin.ModelAdmin):
     list_display = ('nomi', 'mineralizatsiya_preview')
-    fields = ('nomi', 'mineralizatsiya')  # faqat 2 ta ustun
+    fields = ('nomi', 'mineralizatsiya_preview')
+    readonly_fields = ('nomi', 'mineralizatsiya_preview')  # nomi o‘zgartirilmaydi!
 
-    readonly_fields = ('nomi',)  # nomi o‘zgartirilmaydi!
-
+    @admin.display(description="Rasm")
     def mineralizatsiya_preview(self, obj):
-        if obj.mineralizatsiya:
-            return format_html(
-                '<img src="{}" width="100" style="border-radius:6px;">',
-                obj.mineralizatsiya.url
-            )
-        return "Rasm yo‘q"
-
-    mineralizatsiya_preview.short_description = "Rasm"
-
-
+        # Rasm fayl emas, bazaning o'zida (MEDIUMBLOB, PNG) saqlanadi
+        if not obj.mineralizatsiya:
+            return "Rasm yo‘q"
+        return format_html(
+            '<img src="data:image/png;base64,{}" width="100" style="border-radius:6px;">',
+            base64.b64encode(obj.mineralizatsiya).decode(),
+        )

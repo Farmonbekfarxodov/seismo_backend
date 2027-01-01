@@ -23,14 +23,14 @@ class AllIzmereniya(models.Model):
     stansiya = models.CharField(max_length=100, db_index=True)
     skvajina = models.CharField(max_length=100, db_index=True)
     izmereniya = models.CharField(max_length=100)
-    ssdi_id = models.CharField(max_length=100, db_index=True)
+    # Jadvalda `id` ustuni yo'q, asosiy kalit — ssdi_id (int AUTO_INCREMENT)
+    ssdi_id = models.AutoField(primary_key=True)
 
     class Meta:
         db_table = 'all_izmereniya'
         managed = False
         indexes = [
             models.Index(fields=['stansiya', 'skvajina'], name='idx_station_well'),
-            models.Index(fields=['ssdi_id'], name= 'idx_ssid'),
         ]
 
     def __str__(self):

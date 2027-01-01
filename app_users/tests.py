@@ -11,10 +11,20 @@ validatsiya darajasida tekshiriladi — chunki ular haqiqiy `alldata`
 jadvalini talab qiladi.
 """
 
+from django.contrib import admin
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
+from django.db import connection
+from django.db.models import DateTimeField
+from django.test import TestCase
+from django.urls import reverse
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
+
+from app_magnitka.models import Measurement, Station
+from download_base_app.models import HydrogenSeismology
+from seismos_app.models import AllIzmereniya, Malumot
 
 from .models import LoginHistory
 
@@ -278,3 +288,53 @@ class AdminOnlyTests(APITestCase):
             self.assertEqual(resp.status_code, 400, bad)
             self.assertIn("password", resp.data)
         self.assertFalse(User.objects.filter(username="yangi").exists())
+
+
+class AdminPagesTests(TestCase):
+    """Admin paneldagi har bir ro'yxat ochilishi kerak."""
+
+    @classmethod
+    def setUpClass(cls):
+        # managed=False jadvallar migratsiyada bazadagidan farqli yaratiladi yoki
+        # umuman yaratilmaydi, shuning uchun modelga qarab qaytadan yaratiladi.
+        # SQLite'da bu tranzaksiyadan tashqarida, ya'ni super() dan oldin bo'lishi shart
+        existing = connection.introspection.table_names()
+        with connection.schema_editor() as editor:
+            for model in admin.site._registry:
+                if not model._meta.managed:
+                    if model._meta.db_table in existing:
+                        editor.delete_model(model)
+                    editor.create_model(model)
+        super().setUpClass()
+
+    def setUp(self):
+        self.client.force_login(make_user("boshliq", is_staff=True, is_superuser=True))
+
+    def test_every_changelist_opens(self):
+        LoginHistory.objects.create(user=make_user(), success=True)
+        Measurement.objects.create(
+            station=Station.objects.create(name="A", code="A"), measured_at=timezone.now(), value=1
+        )
+        HydrogenSeismology.objects.create(station_code="A", well_code="B", date=timezone.now())
+        AllIzmereniya.objects.create(stansiya="A", skvajina="B", izmereniya="He")
+        for model in admin.site._registry:
+            meta = model._meta
+            url = reverse(f"admin:{meta.app_label}_{meta.model_name}_changelist")
+            with self.subTest(url=url):
+                self.assertEqual(self.client.get(url).status_code, 200)
+
+    def test_malumot_shows_image_from_database(self):
+        with_image = Malumot.objects.create(nomi="Rasmli", mineralizatsiya=b"\x89PNG")
+        Malumot.objects.create(nomi="Bo'sh", mineralizatsiya=b"")
+        page = self.client.get(reverse("admin:seismos_app_malumot_changelist"))
+        self.assertContains(page, "data:image/png;base64,iVBORw==", count=1)
+        self.assertContains(page, "Rasm yo‘q", count=1)
+        page = self.client.get(reverse("admin:seismos_app_malumot_change", args=[with_image.pk]))
+        self.assertContains(page, "data:image/png;base64,iVBORw==")
+
+    def test_no_date_hierarchy_on_datetime_fields(self):
+        # SQLite'da bu xato chiqmaydi: MySQL'da vaqt zonalari jadvali kerak bo'ladi
+        for model, model_admin in admin.site._registry.items():
+            if model_admin.date_hierarchy:
+                field = model._meta.get_field(model_admin.date_hierarchy)
+                self.assertNotIsInstance(field, DateTimeField, model.__name__)

@@ -25,7 +25,8 @@ class HydrogenSeismologyAdmin(admin.ModelAdmin):
     )
     search_fields = ("station_code", "well_code")
     list_filter = ("station_code", "well_code", "date")
-    date_hierarchy = "date"
+    # date_hierarchy ishlatilmaydi: MySQL'da vaqt zonalari jadvali to'ldirilmagan bo'lsa,
+    # DateTimeField uchun u xato beradi
     ordering = ("-date",)
 
 
