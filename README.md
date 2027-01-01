@@ -176,5 +176,5 @@ bo'yicha testlar `*/tests.py` fayllarida.
 
 ## Loglar
 
-`logs/warnings.log` — faqat WARNING va undan yuqori darajalar, 20 MB'lik
+Yagona log fayli `logs/warnings.log` — faqat WARNING va undan yuqori darajalar, 20 MB'lik
 aylanma fayllar. Konsolga log yozilmaydi.

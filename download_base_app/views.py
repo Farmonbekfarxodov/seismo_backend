@@ -26,15 +26,6 @@ from .serializers import (
     CorrectionUpdateSerializer,
 )
 
-# ✅ Logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('seismic_app.log', encoding='utf-8'),
-        logging.StreamHandler()
-    ]
-)
 logger = logging.getLogger(__name__)
 
 # ✅ API maydon nomlarini bazaga mapping qilish
