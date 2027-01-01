@@ -691,6 +691,47 @@ class SaveApiDataTests(SimpleTestCase):
         self.assertEqual(rows, [{"date": D(2026, 3, 5), "102": 7.5}])
 
 
+class UploadApiPartialTests(SimpleTestCase):
+    """Bir quduq yuklanmasa ham, qolganlari saqlanadi."""
+
+    def _upload(self, chunks):
+        from rest_framework.test import APIRequestFactory, force_authenticate
+        from . import views
+        request = APIRequestFactory().post("/upload/api/", {
+            "station": "SMRM", "well": "all_wells",
+            "start_date": "01.03.2026", "end_date": "10.03.2026"}, format="json")
+        force_authenticate(request, user=mock.Mock(is_authenticated=True))
+        saved = []
+
+        def save(conn, chunk):
+            saved.append(chunk)
+            return {"written": 2, "existing": 0, "conflict": 0, "invalid": 0, "zeros": 0}
+
+        with mock.patch.object(views, "get_auth_token", return_value=("t", None)), \
+                mock.patch.object(views, "fetch_data_from_api", side_effect=chunks) as fetch, \
+                mock.patch.object(views.time, "sleep"), \
+                mock.patch.object(views, "get_db_connection"), \
+                mock.patch.object(views, "save_api_data_to_db", side_effect=save):
+            response = views.upload_api(request)
+        return response.status_code, json.loads(response.content), len(saved), fetch.call_count
+
+    def test_other_wells_are_saved(self):
+        from .views import STATIONS_AND_WELLS
+        wells = [w["db_well"] for w in STATIONS_AND_WELLS["SMRM"]["wells"]]
+        status, body, saved, _ = self._upload([[], None] + [[]] * (len(wells) - 2))
+        self.assertEqual((status, body["success"], saved), (200, False, len(wells) - 1))
+        self.assertEqual(body["failed"], [wells[1]])
+        self.assertEqual(body["stats"]["written"], 2 * (len(wells) - 1))
+        self.assertIn(wells[1], body["message"])
+
+    def test_stops_when_api_is_down(self):
+        from .views import STATIONS_AND_WELLS
+        wells = STATIONS_AND_WELLS["SMRM"]["wells"]
+        status, body, saved, calls = self._upload([None] * len(wells))
+        self.assertEqual((status, saved, calls), (502, 0, 2))
+        self.assertEqual(len(body["failed"]), len(wells))
+
+
 # ═══════════════════════ Magnitka yuklash (4-bo'lim) ═══════════════════════
 
 import requests

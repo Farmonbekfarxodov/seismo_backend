@@ -1063,6 +1063,7 @@ def upload_measurements(request):
             logger.warning("⚠️ API bo'sh javob berdi")
             return JsonResponse({
                 "success": False,
+                "empty": True,
                 "message": "API bo'sh javob berdi. Sana oralig'ini tekshiring."
             }, status=400)
 
@@ -1147,6 +1148,15 @@ def get_magnitka_stations(request):
             "message": str(e)
         }, status=500)
 
+def _db_well_name(target):
+    """{"station_code", "well_code"} -> quduqning bazadagi (o'qiladigan) nomi."""
+    wells = STATIONS_AND_WELLS.get(target["station_code"], {}).get("wells", [])
+    return next(
+        (w["db_well"] for w in wells if w["api_well"] == target["well_code"]),
+        target["well_code"],
+    )
+
+
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def upload_api(request):
@@ -1186,8 +1196,18 @@ def upload_api(request):
             else:
                 api_targets.append({"station_code": station_code, "well_code": well_code})
 
-        all_data = []
-        for t in api_targets:
+        # Har quduq olingan zahoti bazaga yoziladi: so'rov o'rtada uzilsa ham,
+        # undan oldingi quduqlar saqlanib qoladi
+        stats = {"written": 0, "existing": 0, "conflict": 0, "invalid": 0, "zeros": 0}
+        failed = []
+        failed_in_row = 0
+        for i, t in enumerate(api_targets):
+            if failed_in_row >= 2:
+                # API javob bermayapti — qolganini kutib o'tirmaymiz
+                failed.extend(_db_well_name(x) for x in api_targets[i:])
+                break
+            if i:
+                time.sleep(1)
             params = {
                 "station_code": t["station_code"],
                 "well_code": t["well_code"],
@@ -1196,14 +1216,24 @@ def upload_api(request):
             }
             chunk = fetch_data_from_api(params, token)
             if chunk is None:
-                return JsonResponse({"success": False, "message": "API'dan olishda xato."}, status=500)
-            all_data.extend(chunk)
-            time.sleep(1)
+                failed.append(_db_well_name(t))
+                failed_in_row += 1
+                continue
+            failed_in_row = 0
 
-        conn = get_db_connection()
-        stats = save_api_data_to_db(conn, all_data)
-        conn.close()
-        bump_version(ALLDATA)
+            conn = get_db_connection()
+            try:
+                for key, count in save_api_data_to_db(conn, chunk).items():
+                    stats[key] += count
+            finally:
+                conn.close()
+            bump_version(ALLDATA)
+
+        if len(failed) == len(api_targets):
+            return JsonResponse({
+                "success": False, "stats": stats, "failed": failed,
+                "message": f"{API_NOMI} dan yuklab bo'lmadi. Keyinroq urinib ko'ring.",
+            }, status=502)
 
         message = f"API orqali {stats['written']} ta qiymat yozildi."
         if stats["existing"]:
@@ -1214,7 +1244,11 @@ def upload_api(request):
             message += f" 0 bo'lgani uchun yozilmadi: {stats['zeros']} ta."
         if stats["invalid"]:
             message += f" Yozib bo'lmadi: {stats['invalid']} ta."
-        return JsonResponse({"success": True, "message": message})
+        if failed:
+            message += f" Bu quduqlar yuklanmadi, qayta yuklang: {', '.join(failed)}."
+        return JsonResponse({
+            "success": not failed, "message": message, "stats": stats, "failed": failed,
+        })
 
     except Exception as e:
         logger.error(f"❌ upload_api xato: {e}", exc_info=True)
