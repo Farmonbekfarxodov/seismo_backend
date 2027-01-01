@@ -143,6 +143,15 @@ class CatalogSearchTests(TestCase):
         data = self._get(start_date="2026-03-02", end_date="2026-03-03").json()
         self.assertEqual(data["count"], 2)
 
+    def test_pages_cover_everything_once(self):
+        with mock.patch.object(views, "PAGE_SIZE", 2):
+            pages = [self._get(start_date="2026-01-01", page=p).json() for p in (1, 2)]
+            last = self._get(start_date="2026-01-01", page=99).json()
+        self.assertEqual([r["Event_date"] for p in pages for r in p["records"]],
+                         ["2026-03-03", "2026-03-02", "2026-03-01"])
+        self.assertEqual([(p["count"], p["page"], p["pages"]) for p in pages], [(3, 1, 2), (3, 2, 2)])
+        self.assertEqual(last["page"], 2)
+
     def test_empty_dates_mean_no_filter(self):
         data = self._get(start_date="", end_date="").json()
         self.assertEqual((data["count"], data["filtered"]), (3, False))

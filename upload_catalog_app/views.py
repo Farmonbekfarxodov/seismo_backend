@@ -1,3 +1,5 @@
+import math
+
 import pandas as pd
 import requests
 import json
@@ -12,6 +14,8 @@ from rest_framework import status
 from seismos_app.cache_version import CATALOG, bump_version
 from .models import Catalog
 from .serializers import CatalogSearchSerializer, CatalogSerializer, ManualEntrySerializer
+
+PAGE_SIZE = 100
 
 DATA_URL = "https://api.smrm.uz/api/earthquakes/central-asia"
 
@@ -199,6 +203,18 @@ def catalog_list(request):
     else:
         records = all_records[:20]
 
+    filtered = bool(start_date or end_date)
+    count = records.count() if filtered else len(records)
+    page, pages = 1, 1
+    # Sahifa so'ralmasa, avvalgidek hammasi qaytadi
+    if filtered and "page" in search.validated_data:
+        pages = max(1, math.ceil(count / PAGE_SIZE))
+        page = min(search.validated_data["page"], pages)
+        # id — vaqti bir xil zilzilalar sahifalar orasida takrorlanmasligi uchun
+        records = records.order_by("-Event_date", "-Event_time", "-id")[
+            (page - 1) * PAGE_SIZE:page * PAGE_SIZE
+        ]
+
     date_range = Catalog.objects.aggregate(
         start_date=Min("Event_date"),
         end_date=Max("Event_date")
@@ -208,8 +224,10 @@ def catalog_list(request):
         "records": CatalogSerializer(records, many=True).data,
         "start_date": date_range["start_date"],
         "end_date": date_range["end_date"],
-        "filtered": bool(start_date or end_date),
-        "count": len(records)
+        "filtered": filtered,
+        "count": count,
+        "page": page,
+        "pages": pages
     })
 
 

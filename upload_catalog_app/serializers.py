@@ -16,6 +16,7 @@ class CatalogSearchSerializer(serializers.Serializer):
 
     start_date = serializers.DateField(required=False)
     end_date = serializers.DateField(required=False)
+    page = serializers.IntegerField(required=False, min_value=1)
 
     def validate(self, attrs):
         start, end = attrs.get("start_date"), attrs.get("end_date")
