@@ -21,8 +21,8 @@ from .models import LoginHistory
 User = get_user_model()
 
 
-def make_user(username="testuser", password="testpass123"):
-    return User.objects.create_user(username=username, password=password)
+def make_user(username="testuser", password="testpass123", **extra):
+    return User.objects.create_user(username=username, password=password, **extra)
 
 
 class JwtAuthTests(APITestCase):
@@ -229,3 +229,52 @@ class WorkingEndpointTests(APITestCase):
         )
         resp = self.client.get("/anomaly/history/")
         self.assertEqual(resp.json()["total_count"], 0)
+
+
+class AdminOnlyTests(APITestCase):
+    """/api/users/ faqat adminlarga ochiq."""
+
+    NEW_USER = {"username": "yangi", "password": "Zilzila-2026x"}
+
+    def test_ordinary_user_gets_403(self):
+        self.client.force_authenticate(user=make_user())
+        self.assertEqual(self.client.get("/api/users/").status_code, 403)
+        resp = self.client.post("/api/users/", self.NEW_USER, format="json")
+        self.assertEqual(resp.status_code, 403)
+
+    def test_ordinary_user_keeps_read_access(self):
+        self.addCleanup(cache.clear)  # bo'sh ro'yxat keyingi testga keshda o'tib ketmasin
+        self.client.force_authenticate(user=make_user())
+        self.assertEqual(self.client.get("/catalog-list/").status_code, 200)
+        self.assertEqual(self.client.get("/magnitka/api/stations/").status_code, 200)
+
+    def test_admin_and_superuser_allowed(self):
+        for user in (make_user("a", is_admin=True), make_user("s", is_superuser=True)):
+            self.client.force_authenticate(user=user)
+            self.assertEqual(self.client.get("/api/users/").status_code, 200)
+            self.assertEqual(self.client.get("/upload/stations-wells/").status_code, 200)
+
+    def test_admin_cannot_create_admin(self):
+        self.client.force_authenticate(user=make_user("a", is_admin=True))
+        resp = self.client.post("/api/users/", {**self.NEW_USER, "is_admin": True}, format="json")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertFalse(User.objects.get(username="yangi").is_admin)
+
+    def test_superuser_creates_admin_only_when_asked(self):
+        self.client.force_authenticate(user=make_user("s", is_superuser=True))
+        self.client.post("/api/users/", self.NEW_USER, format="json")
+        self.client.post(
+            "/api/users/", {**self.NEW_USER, "username": "yangi2", "is_admin": True}, format="json"
+        )
+        self.assertFalse(User.objects.get(username="yangi").is_admin)
+        self.assertTrue(User.objects.get(username="yangi2").is_admin)
+
+    def test_weak_password_rejected(self):
+        self.client.force_authenticate(user=make_user("a", is_admin=True))
+        for bad in ("1", "password", "1234567890"):
+            resp = self.client.post(
+                "/api/users/", {"username": "yangi", "password": bad}, format="json"
+            )
+            self.assertEqual(resp.status_code, 400, bad)
+            self.assertIn("password", resp.data)
+        self.assertFalse(User.objects.filter(username="yangi").exists())
