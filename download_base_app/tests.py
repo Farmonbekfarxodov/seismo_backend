@@ -775,3 +775,68 @@ class MagnitkaUploadTests(SimpleTestCase):
     def test_nothing_loaded_is_502(self):
         status, body = self._upload([None] * 3)
         self.assertEqual((status, body["success"]), (502, False))
+
+
+# ═══════════════════════ SPM papkasi (5-bo'lim) ═══════════════════════
+
+import tempfile
+from pathlib import Path
+
+
+class SpmFolderTests(SimpleTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name) / "spm"
+        self.outside = Path(tmp.name) / "boshqa"
+        for d in (self.folder, self.outside):
+            d.mkdir()
+        self.good = self.folder / "Gidrogeoseysmologiya-A_1.xlsx"
+        self.bad = self.folder / "Gidrogeoseysmologiya-B_1.xlsx"
+        self.foreign = self.outside / "Gidrogeoseysmologiya-C_1.xlsx"
+        for f in (self.good, self.bad, self.foreign):
+            f.write_bytes(b"x")
+
+    def _call(self, data, folder=None):
+        from rest_framework.test import APIRequestFactory, force_authenticate
+        from . import views
+
+        def fake_process(items):
+            self.processed = [name for _, name in items]
+            return 0, [{"file": n, "skvajina": n, "warnings": [],
+                        "params": [{"name": "He"}] if "-A_" in n else []}
+                       for _, n in items]
+
+        self.processed = []
+        request = APIRequestFactory().post("/upload/spm/folder/", data, format="json")
+        force_authenticate(request, user=mock.Mock(is_authenticated=True))
+        folder = str(self.folder) if folder is None else folder
+        with mock.patch.object(views, "SPM_FOLDER", folder), \
+                mock.patch.object(views, "_spm_process_files", side_effect=fake_process):
+            response = views.spm_upload_folder(request)
+        return response.status_code, json.loads(response.content)
+
+    def test_not_configured_is_rejected(self):
+        status, _ = self._call({"folder_path": str(self.outside)}, folder="")
+        self.assertEqual(status, 400)
+        self.assertEqual(self.processed, [])
+
+    def test_path_from_request_is_ignored_and_nothing_deleted(self):
+        status, body = self._call({"folder_path": str(self.outside), "delete_after": True})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.processed, [self.good.name, self.bad.name])
+        self.assertTrue(self.good.exists() and self.bad.exists() and self.foreign.exists())
+
+    def test_symlink_is_skipped(self):
+        (self.folder / "Gidrogeoseysmologiya-C_1.xlsx").symlink_to(self.foreign)
+        self._call({})
+        self.assertEqual(self.processed, [self.good.name, self.bad.name])
+
+    def test_archive_moves_only_processed_files(self):
+        status, body = self._call({"archive_after": True})
+        self.assertEqual((status, body["archived"]), (200, 1))
+        self.assertFalse(self.good.exists())
+        self.assertTrue(self.bad.exists())
+        moved = list((self.folder / "arxiv").rglob("*.xlsx"))
+        self.assertEqual([p.name for p in moved], [self.good.name])
+        self.assertEqual(moved[0].read_bytes(), b"x")

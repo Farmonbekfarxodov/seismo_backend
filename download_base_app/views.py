@@ -4,6 +4,7 @@ import re
 import time
 import logging
 import datetime as dt
+from pathlib import Path
 
 import pandas as pd
 import mysql.connector
@@ -191,6 +192,9 @@ NEW_DB_HOST = config("NEW_DB_HOST", default="localhost")
 NEW_DB_USER = config("NEW_DB_USER", default="root")
 NEW_DB_PASSWORD = config("NEW_DB_PASSWORD", default="")
 NEW_DB_NAME = config("NEW_DB_NAME", default="seismik_backup")
+
+# ✅ SPM fayllar o'qiladigan yagona papka (bo'sh bo'lsa, papkadan o'qish o'chiq)
+SPM_FOLDER = config("SPM_FOLDER", default="")
 
 
 # ==================== Helpers ====================
@@ -1411,23 +1415,32 @@ def spm_upload_files(request):
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def spm_upload_folder(request):
-    """POST /upload/spm/folder/ — serverdagi papkadan Gidrogeoseysmologiya*.xlsx o'qish."""
-    import glob as _glob
-    import os as _os
+    """POST /upload/spm/folder/ — SPM_FOLDER papkasidagi Gidrogeoseysmologiya*.xlsx ni o'qish.
 
+    Papka faqat .env dagi SPM_FOLDER orqali belgilanadi, so'rovdan yo'l
+    qabul qilinmaydi. Fayllar o'chirilmaydi: archive_after=true bo'lsa,
+    o'qilganlari shu papkadagi arxiv/ ichiga ko'chiriladi.
+    """
     s = SpmFolderRequestSerializer(data=request.data)
     if not s.is_valid():
         return JsonResponse({"success": False, "message": "Noto'g'ri parametrlar",
                              "errors": s.errors}, status=400)
-    folder = s.validated_data["folder_path"]
-    delete_after = s.validated_data["delete_after"]
 
-    if not _os.path.isdir(folder):
+    if not SPM_FOLDER:
+        return JsonResponse({
+            "success": False,
+            "message": "Serverda SPM papkasi sozlanmagan (.env dagi SPM_FOLDER).",
+        }, status=400)
+    folder = Path(SPM_FOLDER)
+    if not folder.is_dir():
+        logger.error(f"SPM_FOLDER topilmadi: {folder}")
         return JsonResponse(
-            {"success": False, "message": f"Papka topilmadi: {folder}"}, status=400
+            {"success": False, "message": "SPM papkasi serverda topilmadi."}, status=400
         )
 
-    paths = sorted(_glob.glob(_os.path.join(folder, "Gidrogeoseysmologiya*.xlsx")))
+    # Havola (symlink) orqali papkadan tashqaridagi fayl o'qilmasligi kerak
+    paths = sorted(p for p in folder.glob("Gidrogeoseysmologiya*.xlsx")
+                   if p.is_file() and not p.is_symlink())
     if not paths:
         return JsonResponse({
             "success": False,
@@ -1435,31 +1448,49 @@ def spm_upload_folder(request):
         }, status=400)
 
     try:
-        dates_added, results = _spm_process_files([(p, p) for p in paths])
+        dates_added, results = _spm_process_files([(str(p), p.name) for p in paths])
     except mysql.connector.Error as e:
         return JsonResponse(
             {"success": False, "message": f"Geoseysmo bazasiga ulanishda xato: {e}"}, status=502
         )
 
-    deleted = 0
-    if delete_after:
-        # Desktop skript xatti-harakati: o'qilgan fayllar o'chiriladi
-        # (faqat foydalanuvchi aniq so'raganda)
-        for p in paths:
-            try:
-                _os.remove(p)
-                deleted += 1
-            except OSError as e:
-                logger.warning(f"Faylni o'chirib bo'lmadi {p}: {e}")
+    message = f"{len(results)} ta fayl qayta ishlandi"
+    archived = 0
+    if s.validated_data["archive_after"]:
+        # Birorta parametri ham o'qilmagan fayl joyida qoladi
+        archived = _archive_spm_files(
+            folder, [p for p, r in zip(paths, results) if r["params"]]
+        )
+        message += f", {archived} tasi arxivga ko'chirildi"
 
     return JsonResponse({
         "success": True,
         "dates_added": dates_added,
         "results": results,
-        "deleted": deleted,
-        "message": f"{len(results)} ta fayl qayta ishlandi"
-                   + (f", {deleted} tasi o'chirildi." if delete_after else "."),
+        "archived": archived,
+        "message": message + ".",
     })
+
+
+def _archive_spm_files(folder, paths):
+    """Fayllarni <folder>/arxiv/<vaqt>/ ga ko'chiradi, ko'chirilganlar sonini qaytaradi."""
+    if not paths:
+        return 0
+    target = folder / "arxiv" / dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    try:
+        target.mkdir(parents=True)
+    except OSError as e:
+        logger.warning(f"Arxiv papkasini ochib bo'lmadi {target}: {e}")
+        return 0
+
+    archived = 0
+    for p in paths:
+        try:
+            p.rename(target / p.name)
+            archived += 1
+        except OSError as e:
+            logger.warning(f"Faylni arxivga ko'chirib bo'lmadi {p}: {e}")
+    return archived
 
 
 # ═══════════════════════ QIYMATNI TUZATISH (6-bo'lim) ═══════════════════════

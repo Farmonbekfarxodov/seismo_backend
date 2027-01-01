@@ -43,12 +43,11 @@ class ApiUploadRequestSerializer(serializers.Serializer):
 
 
 class SpmFolderRequestSerializer(serializers.Serializer):
-    """POST /upload/spm/folder/ — serverdagi papkadan o'qish."""
+    """POST /upload/spm/folder/ — SPM_FOLDER papkasidan o'qish."""
 
-    folder_path = serializers.CharField()
-    # Desktop skript fayllarni o'qigach O'CHIRIB yuborardi; serverda bu
-    # xavfli bo'lgani uchun standart holatda o'chirilmaydi
-    delete_after = serializers.BooleanField(required=False, default=False)
+    # Desktop skript fayllarni o'qigach O'CHIRIB yuborardi; serverda ular
+    # faqat arxiv/ ga ko'chiriladi
+    archive_after = serializers.BooleanField(required=False, default=False)
 
 
 class CorrectionLookupSerializer(serializers.Serializer):

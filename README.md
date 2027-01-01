@@ -61,7 +61,12 @@ Tashqi manbalardan ma'lumot yuklash (`download_base_app`):
 LOGIN, USER_NAME, PASS_WORD, DATA                 # geoseysmo API
 LOGIN_MAG, USER_NAME_MAG, PASS_WORD_MAG, DATA_MAG # magnitka API
 NEW_DB_NAME, NEW_DB_USER, NEW_DB_PASSWORD, NEW_DB_HOST, NEW_DB_PORT
+SPM_FOLDER                                        # ixtiyoriy, SPM fayllar papkasi
 ```
+
+`SPM_FOLDER` bo'sh bo'lsa, serverdagi papkadan o'qish o'chiq turadi. Docker'da bu
+konteyner ichidagi yo'l, papkani `docker-compose.yml` dagi `volumes` ga ulash kerak
+(masalan, `./spm:/app/spm` va `SPM_FOLDER=/app/spm`).
 
 `.env` git'ga kiritilmaydi — har bir muhitda o'z nusxasi bo'lishi kerak.
 
@@ -69,12 +74,16 @@ NEW_DB_NAME, NEW_DB_USER, NEW_DB_PASSWORD, NEW_DB_HOST, NEW_DB_PORT
 
 Barcha API endpointlari JWT talab qiladi (`Authorization: Bearer <access>`).
 
+`/api/users/` faqat `is_admin` yoki `is_superuser` bo'lgan foydalanuvchilarga ochiq, boshqalarga
+403 qaytadi. Huquq Django admin panelida (`/admin/`) beriladi.
+
 ### `app_users` — `/api/`
 | Metod | Yo'l | Vazifasi |
 | --- | --- | --- |
 | POST | `/api/token/` | login, access + refresh token |
 | POST | `/api/token/refresh/` | access tokenni yangilash |
-| GET/POST | `/api/users/` | foydalanuvchilar ro'yxati / yaratish |
+| GET/POST | `/api/users/` | foydalanuvchilar ro'yxati / yaratish (faqat admin) |
+| GET | `/api/protected-data/` | joriy foydalanuvchi va uning huquqlari |
 
 `CustomUser` (AUTH_USER_MODEL) va `LoginHistory` modellari.
 Access token 5 daqiqa, refresh 1 kun.
@@ -135,7 +144,7 @@ Modellar: `stations`, `measurements`, `catalog` jadvallari.
 | POST | `upload/transfer/` | ikkinchi bazaga ko'chirish |
 | POST | `upload/magnitka/` | magnitka o'lchovlarini sinxronlash |
 | POST | `upload/spm/files/` | SPM fayllardan yuklash |
-| POST | `upload/spm/folder/` | serverdagi papkadan yuklash |
+| POST | `upload/spm/folder/` | `SPM_FOLDER` papkasidan yuklash |
 
 ## Papka tuzilishi
 
