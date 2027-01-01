@@ -23,8 +23,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
 
 COPY . .
 
-RUN python manage.py collectstatic --noinput || true
-
+# collectstatic docker-entrypoint.sh da bajariladi: bu yerda .env yo'q
 COPY docker-entrypoint.sh /docker-entrypoint.sh
 RUN chmod +x /docker-entrypoint.sh
 

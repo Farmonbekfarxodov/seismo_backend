@@ -69,7 +69,8 @@ SPM_FOLDER                                        # ixtiyoriy, SPM fayllar papka
 konteyner ichidagi yo'l, papkani `docker-compose.yml` dagi `volumes` ga ulash kerak
 (masalan, `./spm:/app/spm` va `SPM_FOLDER=/app/spm`).
 
-`.env` git'ga kiritilmaydi — har bir muhitda o'z nusxasi bo'lishi kerak.
+`.env` git'ga ham, Docker image'ga ham (`.dockerignore`) kiritilmaydi, konteynerga
+`docker-compose.yml` dagi `env_file` orqali beriladi: har bir muhitda o'z nusxasi bo'lishi kerak.
 
 ## Applar va endpointlar
 

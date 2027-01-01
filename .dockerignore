@@ -1,0 +1,56 @@
+# Docker image'ga faqat sayt ishlashi uchun kerakli fayllar tushsin.
+
+# Parollar: .env konteynerga docker-compose.yml dagi env_file orqali beriladi
+.env
+.env.*
+**/.env
+**/.env.*
+user_info.json
+
+# Git, muharrir va yordamchi fayllar
+.git
+.github
+.gitignore
+.dockerignore
+.idea
+.vscode
+.claude
+skills
+*.md
+
+# Docker sozlamalari (docker-entrypoint.sh kerak, u qoladi)
+Dockerfile
+docker-compose*.yml
+
+# Python muhiti va keshi
+.venv
+venv
+env
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.ruff_cache
+.coverage
+htmlcov
+
+# Testlar va diagnostika skriptlari (GitHub'da qoladi)
+**/tests.py
+**/tests
+**/test_*.py
+**/*_debug.py
+seismo_project/settings_test.py
+
+# Serverda yaratiladigan yoki volume orqali ulanadigan papkalar
+logs
+media
+staticfiles
+spm
+**/*.log
+
+# Baza nusxalari
+**/*.sql
+**/*.sql.gz
+**/*.sqlite3
+**/*.dump
+
+node_modules
