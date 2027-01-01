@@ -1,0 +1,26 @@
+name: Tekshiruv
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  testlar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: sudo apt-get update && sudo apt-get install -y default-libmysqlclient-dev pkg-config
+      - run: pip install -r requirements.txt
+      # Testlar SQLite va soxta ma'lumot bilan ishlaydi; bular haqiqiy sozlama emas
+      - name: Sinov uchun .env
+        run: |
+          sed -E 's/^(SECRET_KEY|DB_NAME|DB_USER|DB_PASSWORD|LOGIN|USER_NAME|PASS_WORD|DATA|LOGIN_MAG|USER_NAME_MAG|PASS_WORD_MAG|DATA_MAG)=$/\1=sinov-uchun-qiymat/' .env.example > .env
+      - run: python manage.py makemigrations --check --dry-run --settings=seismo_project.settings_test
+      - run: python manage.py test --settings=seismo_project.settings_test
