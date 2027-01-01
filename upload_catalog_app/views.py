@@ -184,8 +184,10 @@ def catalog_list(request):
         data={k: v for k, v in request.query_params.items() if v}
     )
     if not search.is_valid():
+        order_error = search.errors.get("non_field_errors")
         return Response(
-            {"message": "Sana noto'g'ri. YYYY-MM-DD ko'rinishida kiriting.",
+            {"message": str(order_error[0]) if order_error
+             else "Sana noto'g'ri. YYYY-MM-DD ko'rinishida kiriting.",
              "errors": search.errors},
             status=status.HTTP_400_BAD_REQUEST,
         )
