@@ -12,8 +12,11 @@ jadvalini talab qiladi.
 """
 
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from rest_framework import status
 from rest_framework.test import APITestCase
+
+from .models import LoginHistory
 
 User = get_user_model()
 
@@ -49,6 +52,51 @@ class JwtAuthTests(APITestCase):
         resp = self.client.post("/api/token/refresh/", {"refresh": obtain.data["refresh"]})
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertIn("access", resp.data)
+
+
+class LoginProtectionTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        self.user = make_user()
+
+    def _login(self, password, username="testuser", ip="10.0.0.1"):
+        return self.client.post(
+            "/api/token/", {"username": username, "password": password},
+            HTTP_X_FORWARDED_FOR=ip,
+        ).status_code
+
+    def test_sixth_attempt_is_blocked_even_with_right_password(self):
+        self.assertEqual([self._login("x") for _ in range(5)], [401] * 5)
+        self.assertEqual(self._login("testpass123"), 429)
+
+    def test_fake_forwarded_ip_does_not_bypass(self):
+        codes = [self._login("x", ip=f"1.2.3.{i}, 10.0.0.1") for i in range(6)]
+        self.assertEqual(codes[-1], 429)
+
+    def test_others_are_not_blocked(self):
+        make_user("boshqa")
+        for _ in range(6):
+            self._login("x")
+        self.assertEqual(self._login("testpass123", username="boshqa"), 200)
+        self.assertEqual(self._login("testpass123", ip="10.0.0.2"), 200)
+
+    def test_success_resets_counter(self):
+        for _ in range(2):
+            self.assertEqual([self._login("x") for _ in range(4)], [401] * 4)
+            self.assertEqual(self._login("testpass123"), 200)
+
+    def test_history_is_written(self):
+        self._login("x")
+        self._login("x", username="yoq")
+        self._login("testpass123")
+        rows = LoginHistory.objects.order_by("id").values_list("user", "success", "ip_address")
+        self.assertEqual(list(rows), [
+            (self.user.pk, False, "10.0.0.1"), (self.user.pk, True, "10.0.0.1"),
+        ])
+
+    def test_malformed_body_is_400(self):
+        resp = self.client.post("/api/token/", ["x"], format="json")
+        self.assertEqual(resp.status_code, 400)
 
 
 class EndpointSecurityTests(APITestCase):
