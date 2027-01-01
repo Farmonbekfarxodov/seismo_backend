@@ -42,7 +42,8 @@ ya'ni ikkala repo yonma-yon klon qilingan bo'lishi kerak:
 ```
 
 `docker-entrypoint.sh` har ishga tushishda `migrate` va `collectstatic`
-bajaradi. MySQL va Redis konteynerda emas, xost mashinada turadi deb
+bajaradi. Migratsiya xato bersa, server ishga tushmaydi, sababi
+`docker compose logs backend` da ko'rinadi. MySQL va Redis konteynerda emas, xost mashinada turadi deb
 hisoblanadi (`extra_hosts: host.docker.internal:host-gateway`).
 
 ## `.env` o'zgaruvchilari
