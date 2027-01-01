@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 from typing import Optional, List
 
 import pandas as pd
@@ -75,6 +75,20 @@ def get_active_stations() -> List[Station]:
     return stations
 
 
+def _db_time(value: datetime) -> datetime:
+    """Toshkent vaqtini bazadagi measured_at bilan solishtirishga tayyorlaydi.
+
+    geofizik.uz vaqtni Toshkent bo'yicha beradi va u bazaga o'zgarishsiz
+    yoziladi, Django esa bazadagi vaqtni UTC deb o'qiydi. Filtr chegarasi ham
+    UTC deb belgilanmasa, oraliq 5 soatga siljib ketadi.
+    """
+    return value.replace(tzinfo=dt_timezone.utc)
+
+
+def _tashkent_now() -> datetime:
+    return timezone.localtime().replace(tzinfo=None)
+
+
 def fetch_measurements(
     station_ids: List[int],
     days: int = 365,
@@ -89,9 +103,9 @@ def fetch_measurements(
         ).select_related("station").order_by("measured_at")
 
         if start_date and end_date:
-            qs = qs.filter(measured_at__range=(start_date, end_date))
+            qs = qs.filter(measured_at__range=(_db_time(start_date), _db_time(end_date)))
         elif days and days > 0:
-            cutoff = timezone.now() - timedelta(days=days)
+            cutoff = _db_time(_tashkent_now() - timedelta(days=days))
             qs = qs.filter(measured_at__gte=cutoff)
 
         values = qs.values("station_id", "station__name", "measured_at", "value")
@@ -193,7 +207,7 @@ def compute_reference_median(
             Measurement.objects.filter(
                 station_id=station_id,
                 value__isnull=False,
-                measured_at__range=(padded_start, padded_end),
+                measured_at__range=(_db_time(padded_start), _db_time(padded_end)),
             ).values_list("value", flat=True)
         )
         if len(values) < min_samples:
@@ -377,7 +391,7 @@ def api_measurements(request):
         )
         end_date = (
             datetime.combine(end_raw, datetime.max.time().replace(microsecond=0))
-            if end_raw else datetime.now()
+            if end_raw else _tashkent_now()
         )
 
     df = fetch_measurements(
